@@ -1977,7 +1977,7 @@ bool SetRunInfoToV2(gert::TilingContext* context, Conv3dBpInputV2RunInfo& runInf
 
     if ((opType == optiling::OpTypeV2::kConv3DTransposeV2 || opType == optiling::OpTypeV2::kExtendConvTranspose ||
          opType == optiling::OpTypeV2::kExtendConvTransposeV2) &&
-        (!CheckTranspose(context->GetNodeName(), context) || !CheckBiasParams(context, otherParams) ||
+        (!CheckTranspose(context->GetNodeName(), context) || !CheckBiasParams(context, runInfoV2, opType, otherParams) ||
          !CheckTransposeOutputShape(context, runInfoV2, otherParams))) {
         OP_LOGW(context, "params is invalid");
         return false;

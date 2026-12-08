@@ -1537,3 +1537,533 @@ TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldHwcnExactBytesAn
     // k1=3, n1=0, n0=5, c0=7 -> index ((3 * 1 + 0) * 16 + 5) * 16 + 7 = 855
     EXPECT_EQ(fp16[855], static_cast<uint16_t>(0xC300));
 }
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasWithOrigBiasAndSharedConstImmutable)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasWithOrigBiasAndSharedConstImmutable");
+    const std::vector<int64_t> filterShape = {32, 8, 3, 3}; // NCHW: [Cout=32, Cin=8, Hk=3, Wk=3]
+    const std::vector<int64_t> biasShape = {8};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                   .WithBias(DT_INT32, biasShape);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("pads", std::vector<int64_t>{1, 1, 1, 1});
+    cfg.SetAttr("offset_x", static_cast<int64_t>(-17));
+
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                     .AddNode(cfg, {0, 1})
+                     .AddRelu(ReluConfig::Basic("SharedBiasUser", DT_INT32, FORMAT_ND, biasShape))
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                     .Connect("BiasConst", 0, "SharedBiasUser", 0)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+
+    std::vector<int8_t> wRaw(32U * 8U * 3U * 3U);
+    for (size_t i = 0; i < wRaw.size(); ++i) {
+        wRaw[i] = static_cast<int8_t>(static_cast<int>(i % 13U) - 6);
+    }
+    std::vector<int32_t> bRaw = {10, -20, 30, -40, 50, -60, 70, -80};
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+    AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    int64_t prefoldAttr = 0;
+    ASSERT_EQ(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+    EXPECT_EQ(prefoldAttr, 1);
+
+    // Check folded bias Const [4 * 8 = 32] INT32 values element-by-element
+    auto foldedBiasNode = extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first;
+    ASSERT_NE(foldedBiasNode, nullptr);
+    TensorDesc foldedBiasDesc;
+    ASSERT_EQ(foldedBiasNode->GetOutputDesc(0, foldedBiasDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(foldedBiasDesc.GetDataType(), DT_INT32);
+    EXPECT_EQ(foldedBiasDesc.GetShape().GetDims(), (std::vector<int64_t>{32}));
+    Tensor foldedBiasVal;
+    ASSERT_EQ(foldedBiasNode->GetAttr("value", foldedBiasVal), GRAPH_SUCCESS);
+    ASSERT_EQ(foldedBiasVal.GetSize(), 32U * sizeof(int32_t));
+    const auto* got = reinterpret_cast<const int32_t*>(foldedBiasVal.GetData());
+
+    // Reference: s=(2,2), p=(1,1), k=(3,3) -> phase ph has kh with (ph+1-kh)%2==0
+    for (int ph = 0; ph < 2; ++ph) {
+        for (int pw = 0; pw < 2; ++pw) {
+            const int p = ph * 2 + pw;
+            for (int c = 0; c < 8; ++c) {
+                int64_t sAll = 0;
+                int64_t sPh = 0;
+                for (int co = 0; co < 32; ++co) {
+                    for (int kh = 0; kh < 3; ++kh) {
+                        for (int kw = 0; kw < 3; ++kw) {
+                            const int64_t v = wRaw[((co * 8 + c) * 3 + kh) * 3 + kw];
+                            sAll += v;
+                            if (((ph + 1 - kh) & 1) == 0 && ((pw + 1 - kw) & 1) == 0) {
+                                sPh += v;
+                            }
+                        }
+                    }
+                }
+                const int32_t expVal = static_cast<int32_t>(static_cast<int64_t>(bRaw[c]) + (-17LL) * (sAll - sPh));
+                EXPECT_EQ(got[p * 8 + c], expVal) << "p=" << p << " c=" << c;
+            }
+        }
+    }
+
+    // Shared BiasConst consumed by SharedBiasUser must remain 100% untouched!
+    auto origBiasNode = graph->FindNodeByName("BiasConst");
+    ASSERT_NE(origBiasNode, nullptr);
+    TensorDesc origBiasDesc;
+    ASSERT_EQ(origBiasNode->GetOutputDesc(0, origBiasDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(origBiasDesc.GetShape().GetDims(), biasShape);
+    Tensor origBiasVal;
+    ASSERT_EQ(origBiasNode->GetAttr("value", origBiasVal), GRAPH_SUCCESS);
+    ASSERT_EQ(origBiasVal.GetSize(), bRaw.size() * sizeof(int32_t));
+    EXPECT_EQ(std::memcmp(origBiasVal.GetData(), bRaw.data(), origBiasVal.GetSize()), 0);
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasWithoutOrigBiasAndEmptyPhase)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasWithoutOrigBiasAndEmptyPhase");
+    const std::vector<int64_t> filterShape = {32, 4, 2, 2}; // NCHW: [Cout=32, Cin=4, Hk=2, Wk=2]
+    // s=(2,2), d=(2,2), p=(0,0) -> only phase (0,0) has taps (kh=0,1; kw=0,1); phases (0,1),(1,0),(1,1) are EMPTY!
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 32, 4, 4}, filterShape, {1, 4, 9, 9});
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("dilations", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("pads", std::vector<int64_t>{0, 0, 0, 0});
+    cfg.SetAttr("offset_x", static_cast<int64_t>(13));
+
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+
+    std::vector<int8_t> wRaw(32U * 4U * 2U * 2U);
+    for (size_t i = 0; i < wRaw.size(); ++i) {
+        wRaw[i] = static_cast<int8_t>(static_cast<int>(i % 9U) - 4);
+    }
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    int64_t prefoldAttr = 0;
+    ASSERT_EQ(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+    EXPECT_EQ(prefoldAttr, 1);
+
+    auto foldedBiasNode = extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first;
+    ASSERT_NE(foldedBiasNode, nullptr);
+    Tensor foldedBiasVal;
+    ASSERT_EQ(foldedBiasNode->GetAttr("value", foldedBiasVal), GRAPH_SUCCESS);
+    ASSERT_EQ(foldedBiasVal.GetSize(), 16U * sizeof(int32_t));
+    const auto* got = reinterpret_cast<const int32_t*>(foldedBiasVal.GetData());
+
+    for (int c = 0; c < 4; ++c) {
+        int64_t sAll = 0;
+        for (int co = 0; co < 32; ++co) {
+            for (int kh = 0; kh < 2; ++kh) {
+                for (int kw = 0; kw < 2; ++kw) {
+                    sAll += wRaw[((co * 4 + c) * 2 + kh) * 2 + kw];
+                }
+            }
+        }
+        // Phase 0 contains ALL taps -> S_all - S_0 == 0
+        EXPECT_EQ(got[0 * 4 + c], 0);
+        // Empty phases 1, 2, 3 have S_p == 0 -> offset_x * S_all
+        const int32_t expEmpty = static_cast<int32_t>(13LL * sAll);
+        EXPECT_EQ(got[1 * 4 + c], expEmpty);
+        EXPECT_EQ(got[2 * 4 + c], expEmpty);
+        EXPECT_EQ(got[3 * 4 + c], expEmpty);
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasGroupedLayout)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasGroupedLayout");
+    const std::vector<int64_t> filterShape = {64, 4, 2, 2}; // groups=4 -> coutG=16, cinG=4, oriCin=16
+    const std::vector<int64_t> biasShape = {16};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 64, 4, 4}, filterShape, {1, 16, 8, 8})
+                   .WithBias(DT_INT32, biasShape);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("groups", static_cast<int64_t>(4));
+    cfg.SetAttr("offset_x", static_cast<int64_t>(-23));
+
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+
+    std::vector<int8_t> wRaw(64U * 4U * 2U * 2U);
+    for (size_t i = 0; i < wRaw.size(); ++i) {
+        wRaw[i] = static_cast<int8_t>(static_cast<int>((i * 7U) % 19U) - 9);
+    }
+    std::vector<int32_t> bRaw(16);
+    for (int i = 0; i < 16; ++i) {
+        bRaw[i] = (i + 1) * 100 - 500;
+    }
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+    AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    auto foldedBiasNode = extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first;
+    ASSERT_NE(foldedBiasNode, nullptr);
+    Tensor foldedBiasVal;
+    ASSERT_EQ(foldedBiasNode->GetAttr("value", foldedBiasVal), GRAPH_SUCCESS);
+    ASSERT_EQ(foldedBiasVal.GetSize(), 64U * sizeof(int32_t));
+    const auto* got = reinterpret_cast<const int32_t*>(foldedBiasVal.GetData());
+
+    for (int g = 0; g < 4; ++g) {
+        for (int ph = 0; ph < 2; ++ph) {
+            for (int pw = 0; pw < 2; ++pw) {
+                const int p = ph * 2 + pw;
+                for (int c = 0; c < 4; ++c) {
+                    int64_t sAll = 0;
+                    int64_t sPh = 0;
+                    for (int co = 0; co < 16; ++co) {
+                        const int coAbs = g * 16 + co;
+                        for (int kh = 0; kh < 2; ++kh) {
+                            for (int kw = 0; kw < 2; ++kw) {
+                                const int64_t v = wRaw[((coAbs * 4 + c) * 2 + kh) * 2 + kw];
+                                sAll += v;
+                                if (kh == ph && kw == pw) {
+                                    sPh += v;
+                                }
+                            }
+                        }
+                    }
+                    const int32_t expVal = static_cast<int32_t>(static_cast<int64_t>(bRaw[g * 4 + c]) + (-23LL) * (sAll - sPh));
+                    EXPECT_EQ(got[(g * 4 + p) * 4 + c], expVal) << "g=" << g << " p=" << p << " c=" << c;
+                }
+            }
+        }
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasRejectsDynamicBiasBeforePostCube)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasRejectsDynamicBiasBeforePostCube");
+    const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+    const std::vector<int64_t> biasShape = {8};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                   .WithBias(DT_INT32, biasShape);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("offset_x", static_cast<int64_t>(-17));
+
+    // Bias input 3 comes from a dynamic Data node (not Const): must fail-closed BEFORE PostCube mutates graph!
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1, 3})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                     .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                     .SetOutput("AscendDequant")
+                     .Build();
+    std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 1);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+    RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+    EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasNotTriggeredForStride1OrZeroOffset)
+{
+    // Case A: A8W8 offset_x != 0 with stride=(1,1) -> no stride holes -> must NOT fold bias!
+    {
+        TestGraph builder("chip52NoFoldStride1");
+        const std::vector<int64_t> filterShape = {32, 8, 3, 3};
+        const std::vector<int64_t> biasShape = {8};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 8, 6, 6})
+                       .WithBias(DT_INT32, biasShape);
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 1, 1});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(-17));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                         .SetOutput("Conv2DTranspose")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 8U * 3U * 3U, 2);
+        std::vector<int32_t> bRaw(8, 5);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        int64_t prefoldAttr = 0;
+        EXPECT_NE(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+        TensorDesc bDesc;
+        ASSERT_EQ(extendNode.GetInputDesc(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX, bDesc), GRAPH_SUCCESS);
+        EXPECT_EQ(bDesc.GetShape().GetDims(), biasShape);
+    }
+    // Case B: A8W8 offset_x == 0 with stride=(2,2) -> symmetric -> must NOT fold bias!
+    {
+        TestGraph builder("chip52NoFoldZeroOffset");
+        const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+        const std::vector<int64_t> biasShape = {8};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                       .WithBias(DT_INT32, biasShape);
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(0));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                         .SetOutput("Conv2DTranspose")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 2);
+        std::vector<int32_t> bRaw(8, 5);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        int64_t prefoldAttr = 0;
+        EXPECT_NE(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasNotTriggeredOnSplitSoc)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasNotTriggeredOnSplitSoc");
+    const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+    const std::vector<int64_t> biasShape = {8};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                   .WithBias(DT_INT32, biasShape);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("offset_x", static_cast<int64_t>(-17));
+
+    auto graph = builder.SetSoc(SocConfig("DAV_3510", "Ascend950PR_9589", "split"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+    std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 2);
+    std::vector<int32_t> bRaw(8, 5);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+    AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    int64_t prefoldAttr = 0;
+    EXPECT_NE(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+    TensorDesc bDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX, bDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(bDesc.GetShape().GetDims(), biasShape);
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasWithScaleBothWithAndWithoutOrigBias)
+{
+    // Subcase A: hasBias == false + hasScale == true (boundary scale slot = 3, internal folded bias wired to port 3)
+    {
+        TestGraph builder("chip52PrefoldNoBiasWithScale");
+        const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 8, 8, 8});
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(-11));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16, FORMAT_NCHW,
+                                                                      {1, 8, 8, 8}, {8}))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .SetOutput("AscendDequant")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 3);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        int64_t prefoldAttr = 0;
+        ASSERT_EQ(extendNode.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+        EXPECT_EQ(prefoldAttr, 1);
+        ASSERT_NE(extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first, nullptr);
+        ASSERT_NE(extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::SCALE_INDEX).first, nullptr);
+        TensorDesc bDesc;
+        ASSERT_EQ(extendNode.GetInputDesc(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX, bDesc), GRAPH_SUCCESS);
+        EXPECT_EQ(bDesc.GetShape().GetDims(), (std::vector<int64_t>{32}));
+    }
+    // Subcase B: hasBias == true + hasScale == true (boundary scale slot = 4, unused iBias = 3, folded Const at port 3)
+    {
+        TestGraph builder("chip52PrefoldWithBiasAndScale");
+        const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+        const std::vector<int64_t> biasShape = {8};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                       .WithBias(DT_INT32, biasShape);
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(-128));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16, FORMAT_NCHW,
+                                                                      {1, 8, 8, 8}, {8}))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .SetOutput("AscendDequant")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, -128);
+        std::vector<int32_t> bRaw(8, std::numeric_limits<int32_t>::max()); // triggers 32-bit two's-complement wrap
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(),
+                        bRaw.size() * sizeof(int32_t));
+
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        ASSERT_NE(extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::SCALE_INDEX).first, nullptr);
+        auto fbNode = extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first;
+        ASSERT_NE(fbNode, nullptr);
+        Tensor fbVal;
+        ASSERT_EQ(fbNode->GetAttr("value", fbVal), GRAPH_SUCCESS);
+        const auto* got = reinterpret_cast<const int32_t*>(fbVal.GetData());
+        // Each phase misses 3 taps * 32 cout * (-128) = -12288; * (-128) = +1572864; wrapped with INT32_MAX
+        const int32_t expWrap = static_cast<int32_t>(
+            static_cast<uint32_t>(static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1572864ULL));
+        EXPECT_EQ(got[0], expWrap);
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasNhwcAndHwcnAndBadBiasReject)
+{
+    // NHWC filter layout [Cout=32, Hk=2, Wk=2, Cin=4] + HWCN filter layout [Hk=2, Wk=2, Cin=4, Cout=32]
+    for (Format fFmt : {FORMAT_NHWC, FORMAT_HWCN}) {
+        TestGraph builder(fFmt == FORMAT_NHWC ? "chip52BiasNhwc" : "chip52BiasHwcn");
+        const std::vector<int64_t> filterShape =
+            (fFmt == FORMAT_NHWC) ? std::vector<int64_t>{32, 2, 2, 4} : std::vector<int64_t>{2, 2, 4, 32};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 4, 8, 8});
+        cfg.inputs[2].format = fFmt;
+        cfg.inputs[2].tensorDesc.SetFormat(fFmt);
+        cfg.inputs[2].tensorDesc.SetOriginFormat(fFmt);
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(5));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, fFmt, filterShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .SetOutput("Conv2DTranspose")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 2U * 2U * 4U, 0);
+        // Set unique values at (co=0, kh, kw, c=1): kh*2+kw+1
+        for (int kh = 0; kh < 2; ++kh) {
+            for (int kw = 0; kw < 2; ++kw) {
+                const int8_t val = static_cast<int8_t>(kh * 2 + kw + 1);
+                const size_t idx = (fFmt == FORMAT_NHWC)
+                                       ? static_cast<size_t>(((0 * 2 + kh) * 2 + kw) * 4 + 1)
+                                       : static_cast<size_t>(((kh * 2 + kw) * 4 + 1) * 32 + 0);
+                wRaw[idx] = val;
+            }
+        }
+        AttachConstData(builder, "FilterConst", DT_INT8, fFmt, filterShape, wRaw.data(), wRaw.size());
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        auto fbNode = extendNode.GetInDataNodesAndPortIndexs(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX).first;
+        ASSERT_NE(fbNode, nullptr);
+        Tensor fbVal;
+        ASSERT_EQ(fbNode->GetAttr("value", fbVal), GRAPH_SUCCESS);
+        const auto* got = reinterpret_cast<const int32_t*>(fbVal.GetData());
+        // S_all[c=1] = 1+2+3+4 = 10; phase p has S_p = p+1 -> eff = 5 * (10 - (p+1))
+        for (int p = 0; p < 4; ++p) {
+            EXPECT_EQ(got[p * 4 + 1], 5 * (10 - (p + 1)));
+            EXPECT_EQ(got[p * 4 + 0], 0);
+        }
+    }
+
+    // Fail-closed: wrong Const bias length (7 != oriCin=8) rejected BEFORE PostCube mutation!
+    {
+        TestGraph builder("chip52BiasWrongLenReject");
+        const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+        const std::vector<int64_t> badBiasShape = {7};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                       .WithBias(DT_INT32, badBiasShape);
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        cfg.SetAttr("offset_x", static_cast<int64_t>(-7));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, badBiasShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .SetOutput("AscendDequant")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 1);
+        std::vector<int32_t> bRaw(7, 1);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, badBiasShape, bRaw.data(),
+                        bRaw.size() * sizeof(int32_t));
+        RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+        EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PrefoldedPhaseBiasUntouchedOnDualOutputV2)
+{
+    TestGraph builder("chip52PrefoldedPhaseBiasUntouchedOnDualOutputV2");
+    const std::vector<int64_t> filterShape = {32, 8, 2, 2};
+    const std::vector<int64_t> biasShape = {8};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, 32, 4, 4}, filterShape, {1, 8, 8, 8})
+                   .WithBias(DT_INT32, biasShape);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("offset_x", static_cast<int64_t>(-9));
+
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(ConstNodeConfig::Basic("BiasConst", DT_INT32, FORMAT_ND, biasShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .Connect("BiasConst", 0, "Conv2DTranspose", 3)
+                     .AddAscendDequant(AscendDequantConfig::Basic("Dequant0", DT_FLOAT16, FORMAT_NCHW, {1, 8, 8, 8}, {8}))
+                     .AddAscendRequant(AscendRequantConfig::Basic("Requant1", FORMAT_NCHW, {1, 8, 8, 8}))
+                     .Connect("Conv2DTranspose", 0, "Dequant0", 0)
+                     .Connect("Conv2DTranspose", 0, "Requant1", 0)
+                     .SetOutput("Dequant0")
+                     .SetOutput("Requant1")
+                     .Build();
+    std::vector<int8_t> wRaw(32U * 8U * 2U * 2U, 2);
+    std::vector<int32_t> bRaw(8, 3);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+    AttachConstData(builder, "BiasConst", DT_INT32, FORMAT_ND, biasShape, bRaw.data(), bRaw.size() * sizeof(int32_t));
+
+    RunPassAndCheck(graph, SUCCESS, true, true);
+    GNode extendV2;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTransposeV2", extendV2));
+    int64_t prefoldAttr = 0;
+    EXPECT_NE(extendV2.GetAttr("_convt52_prefolded_phase_bias", prefoldAttr), GRAPH_SUCCESS);
+    TensorDesc bDesc;
+    ASSERT_EQ(extendV2.GetInputDesc(ops::Conv2DTransposeFixpipeFusion::BIAS_INDEX, bDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(bDesc.GetShape().GetDims(), biasShape);
+}

@@ -287,7 +287,8 @@ bool CheckOutputPaddingDtype(const char* opName, const gert::TilingContext* cont
                              bool outputPaddingAllNonNegative);
 bool CheckOffsetXAndOffsetW(const char* opName, const gert::TilingContext* context, const gert::RuntimeAttrs* attrs);
 bool CheckTranspose(const char* opName, const gert::TilingContext* context);
-bool CheckBiasParams(gert::TilingContext* context, const OtherParams& otherParams);
+bool CheckBiasParams(gert::TilingContext* context, const Conv3dBpInputV2RunInfo& runInfoV2,
+                     const optiling::OpTypeV2 opType, const OtherParams& otherParams);
 void SetInitOutput(Conv3dBpInputV2RunInfo& runInfoV2, const optiling::OpTypeV2 opType, const OtherParams& otherParams);
 
 } // namespace Conv

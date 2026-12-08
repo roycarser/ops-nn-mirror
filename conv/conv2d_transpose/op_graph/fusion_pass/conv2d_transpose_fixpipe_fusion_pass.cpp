@@ -567,6 +567,190 @@ bool FoldPolyphaseWeightConst(const TensorDesc& srcDesc, const Tensor& srcTensor
     outTensor = Tensor(outDesc, foldedBytes);
     return true;
 }
+
+bool FoldAsymPhaseBiasConst(const TensorDesc& srcFilterDesc, const Tensor& srcFilterTensor,
+                            const int32_t* origBiasPtr, int64_t groups, int64_t sh, int64_t sw,
+                            int64_t dh, int64_t dw, int64_t pt, int64_t pl, int32_t effOffsetX,
+                            TensorDesc& outBiasDesc, Tensor& outBiasTensor)
+{
+    constexpr int64_t kMaxPolyStride = 64;
+    constexpr int64_t kMaxPolyPhases = 256;
+    if (effOffsetX == 0 || groups <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || pt < 0 || pl < 0 ||
+        sh > kMaxPolyStride || sw > kMaxPolyStride || sh * sw > kMaxPolyPhases || sh * sw <= 1) {
+        return false;
+    }
+
+    Format srcFmt = srcFilterDesc.GetFormat();
+    std::vector<int64_t> srcDims = srcFilterDesc.GetShape().GetDims();
+    if (srcFmt == FORMAT_ND || srcFmt == FORMAT_RESERVED) {
+        srcFmt = srcFilterDesc.GetOriginFormat();
+        srcDims = srcFilterDesc.GetOriginShape().GetDims();
+    }
+    if ((srcFmt != FORMAT_NCHW && srcFmt != FORMAT_NHWC && srcFmt != FORMAT_HWCN) || srcDims.size() != 4U ||
+        srcFilterDesc.GetDataType() != DT_INT8) {
+        return false;
+    }
+    for (int64_t d : srcDims) {
+        if (d <= 0) {
+            return false;
+        }
+    }
+
+    int64_t oriCout = 0;
+    int64_t cinG = 0;
+    int64_t hk = 0;
+    int64_t wk = 0;
+    if (srcFmt == FORMAT_NCHW) {
+        oriCout = srcDims[0];
+        cinG = srcDims[1];
+        hk = srcDims[2];
+        wk = srcDims[3];
+    } else if (srcFmt == FORMAT_NHWC) {
+        oriCout = srcDims[0];
+        hk = srcDims[1];
+        wk = srcDims[2];
+        cinG = srcDims[3];
+    } else {
+        hk = srcDims[0];
+        wk = srcDims[1];
+        cinG = srcDims[2];
+        oriCout = srcDims[3];
+    }
+    if (oriCout % groups != 0) {
+        return false;
+    }
+    const int64_t coutG = oriCout / groups;
+    const int64_t oriCin = groups * cinG;
+    const int64_t nPhases = sh * sw;
+
+    uint64_t expectedFilterBytes = 0ULL;
+    uint64_t outElems = 0ULL;
+    uint64_t outBytes = 0ULL;
+    const uint64_t outBytesLimit = (1ULL << 28);
+    if (srcFilterTensor.GetData() == nullptr ||
+        !CheckedMulU64(static_cast<uint64_t>(oriCout), static_cast<uint64_t>(cinG), expectedFilterBytes) ||
+        !CheckedMulU64(expectedFilterBytes, static_cast<uint64_t>(hk), expectedFilterBytes) ||
+        !CheckedMulU64(expectedFilterBytes, static_cast<uint64_t>(wk), expectedFilterBytes) ||
+        srcFilterTensor.GetSize() != expectedFilterBytes ||
+        !CheckedMulU64(static_cast<uint64_t>(nPhases), static_cast<uint64_t>(oriCin), outElems) ||
+        !CheckedMulU64(outElems, static_cast<uint64_t>(sizeof(int32_t)), outBytes) ||
+        outElems == 0ULL || outBytes > outBytesLimit) {
+        return false;
+    }
+
+    const int64_t gh = GcdI64(sh, dh);
+    const int64_t gw = GcdI64(sw, dw);
+    const int64_t stepKh = sh / gh;
+    const int64_t stepKw = sw / gw;
+
+    // Collect taps for every phase p = ph * sw + pw in [0, sh * sw); empty phases have taps.empty().
+    std::vector<PolyPhaseTapList> allPhases(static_cast<size_t>(nPhases));
+    for (int64_t ph = 0; ph < sh; ++ph) {
+        int64_t khCnt = 0;
+        int64_t khMax = 0;
+        for (int64_t k = 0; k < hk; ++k) {
+            if (ModPosI64(ph + pt - k * dh, sh) == 0) {
+                ++khCnt;
+                khMax = k;
+            }
+        }
+        if (khCnt == 0) {
+            continue;
+        }
+        for (int64_t pw = 0; pw < sw; ++pw) {
+            int64_t kwCnt = 0;
+            int64_t kwMax = 0;
+            for (int64_t k = 0; k < wk; ++k) {
+                if (ModPosI64(pw + pl - k * dw, sw) == 0) {
+                    ++kwCnt;
+                    kwMax = k;
+                }
+            }
+            if (kwCnt == 0) {
+                continue;
+            }
+            auto& ptl = allPhases[static_cast<size_t>(ph * sw + pw)];
+            ptl.taps.reserve(static_cast<size_t>(khCnt * kwCnt));
+            for (int64_t th = 0; th < khCnt; ++th) {
+                const int64_t kh = khMax - th * stepKh;
+                for (int64_t tw = 0; tw < kwCnt; ++tw) {
+                    const int64_t kw = kwMax - tw * stepKw;
+                    ptl.taps.emplace_back(kh, kw);
+                }
+            }
+        }
+    }
+
+    const uint8_t* srcRaw = srcFilterTensor.GetData();
+    auto srcElemIdx = [&](int64_t g, int64_t coutLocal, int64_t kh, int64_t kw, int64_t cinLocal) -> uint64_t {
+        const uint64_t coutAbs = static_cast<uint64_t>(g * coutG + coutLocal);
+        if (srcFmt == FORMAT_NCHW) {
+            return ((coutAbs * static_cast<uint64_t>(cinG) + static_cast<uint64_t>(cinLocal)) *
+                        static_cast<uint64_t>(hk) +
+                    static_cast<uint64_t>(kh)) *
+                       static_cast<uint64_t>(wk) +
+                   static_cast<uint64_t>(kw);
+        }
+        if (srcFmt == FORMAT_HWCN) {
+            return ((static_cast<uint64_t>(kh) * static_cast<uint64_t>(wk) + static_cast<uint64_t>(kw)) *
+                        static_cast<uint64_t>(cinG) +
+                    static_cast<uint64_t>(cinLocal)) *
+                       static_cast<uint64_t>(oriCout) +
+                   coutAbs;
+        }
+        return ((coutAbs * static_cast<uint64_t>(hk) + static_cast<uint64_t>(kh)) *
+                    static_cast<uint64_t>(wk) +
+                static_cast<uint64_t>(kw)) *
+                   static_cast<uint64_t>(cinG) +
+               static_cast<uint64_t>(cinLocal);
+    };
+
+    // Output layout: 1D DT_INT32 [g][p][cin_g] of total length groups * nPhases * cinG == nPhases * oriCin.
+    std::vector<int32_t> foldedBias(static_cast<size_t>(outElems), 0);
+    std::vector<int64_t> sAll(static_cast<size_t>(cinG), 0);
+    const int64_t ox64 = static_cast<int64_t>(effOffsetX);
+
+    for (int64_t g = 0; g < groups; ++g) {
+        std::fill(sAll.begin(), sAll.end(), 0);
+        for (int64_t co = 0; co < coutG; ++co) {
+            for (int64_t kh = 0; kh < hk; ++kh) {
+                for (int64_t kw = 0; kw < wk; ++kw) {
+                    for (int64_t c = 0; c < cinG; ++c) {
+                        const int8_t wVal = static_cast<int8_t>(srcRaw[srcElemIdx(g, co, kh, kw, c)]);
+                        sAll[static_cast<size_t>(c)] += static_cast<int64_t>(wVal);
+                    }
+                }
+            }
+        }
+        for (int64_t p = 0; p < nPhases; ++p) {
+            const auto& taps = allPhases[static_cast<size_t>(p)].taps;
+            for (int64_t c = 0; c < cinG; ++c) {
+                int64_t sPhase = 0;
+                for (const auto& tap : taps) {
+                    for (int64_t co = 0; co < coutG; ++co) {
+                        const int8_t wVal = static_cast<int8_t>(srcRaw[srcElemIdx(g, co, tap.first, tap.second, c)]);
+                        sPhase += static_cast<int64_t>(wVal);
+                    }
+                }
+                const int64_t b0 = (origBiasPtr != nullptr) ? static_cast<int64_t>(origBiasPtr[g * cinG + c]) : 0;
+                const int64_t delta = ox64 * (sAll[static_cast<size_t>(c)] - sPhase);
+                const uint32_t effU32 = static_cast<uint32_t>(static_cast<uint64_t>(b0) + static_cast<uint64_t>(delta));
+                foldedBias[static_cast<size_t>((g * nPhases + p) * cinG + c)] = static_cast<int32_t>(effU32);
+            }
+        }
+    }
+
+    outBiasDesc = TensorDesc();
+    outBiasDesc.SetDataType(DT_INT32);
+    outBiasDesc.SetOriginDataType(DT_INT32);
+    outBiasDesc.SetFormat(FORMAT_ND);
+    outBiasDesc.SetOriginFormat(FORMAT_ND);
+    outBiasDesc.SetShape(Shape({static_cast<int64_t>(outElems)}));
+    outBiasDesc.SetOriginShape(Shape({static_cast<int64_t>(outElems)}));
+    outBiasTensor = Tensor(outBiasDesc, reinterpret_cast<const uint8_t*>(foldedBias.data()),
+                           static_cast<size_t>(outBytes));
+    return true;
+}
 } // namespace
 
 void Conv2DTransposeFixpipeFusionPass::InitMember()
@@ -588,6 +772,9 @@ void Conv2DTransposeFixpipeFusionPass::InitMember()
     usePolyphaseWeightFold = false;
     polyWeightDesc = TensorDesc();
     polyWeightTensor = Tensor();
+    usePrefoldedPhaseBias = false;
+    polyBiasDesc = TensorDesc();
+    polyBiasTensor = Tensor();
     biasDesc = TensorDesc();
     outputDesc1 = TensorDesc();
     outputPadding = {0, 0, 0, 0};
@@ -1350,8 +1537,12 @@ bool Conv2DTransposeFixpipeFusionPass::UpdateExtendConvTransposeDesc(GNode& exte
     OP_CHECK_IF(extendConvTransposeNode.UpdateInputDesc(FILTER_INDEX, unsqueezeFilterOutDesc) != GRAPH_SUCCESS,
                 OP_LOGE(GetNodeType().GetString(), "Update filter tensor desc failed."), return false);
 
-    // step4: update bias
-    if (hasBias) {
+    // step4: update bias (use folded [nPhases * oriCin] INT32 desc when A8W8 offset_x != 0 folded)
+    if (usePrefoldedPhaseBias) {
+        OP_CHECK_IF(extendConvTransposeNode.UpdateInputDesc(BIAS_INDEX, polyBiasDesc) != GRAPH_SUCCESS,
+                    OP_LOGE(GetNodeType().GetString(), "Update prefolded phase bias tensor desc failed."),
+                    return false);
+    } else if (hasBias) {
         OP_CHECK_IF(extendConvTransposeNode.UpdateInputDesc(BIAS_INDEX, biasDesc) != GRAPH_SUCCESS,
                     OP_LOGE(GetNodeType().GetString(), "Update bias tensor desc failed."), return false);
     }
@@ -1483,7 +1674,81 @@ bool Conv2DTransposeFixpipeFusionPass::PreparePolyphaseWeightFold(const GNode& c
             return false;
         }
     }
+
+    // For A8W8 with asymmetric offset_x != 0 and stride > 1, fold stride-hole compensation offline into
+    // a per-phase INT32 Const bias [g][p][cin_g]. Fail-closed here if bias is dynamic (non-Const).
+    const int32_t effOffsetX = static_cast<int32_t>(static_cast<int8_t>(offsetX));
+    if (input1Desc.GetDataType() == DT_INT8 && input2Desc.GetDataType() == DT_INT8 &&
+        effOffsetX != 0 && sh * sw > 1) {
+        if (!PreparePrefoldedPhaseBias(convTransposeNode, origConstDesc, origConstTensor,
+                                       groups, sh, sw, dh, dw, pt, pl, effOffsetX)) {
+            OP_LOGE(GetNodeType().GetString(), "PreparePrefoldedPhaseBias failed for asymmetric A8W8 node.");
+            return false;
+        }
+        usePrefoldedPhaseBias = true;
+    }
     return true;
+}
+
+bool Conv2DTransposeFixpipeFusionPass::PreparePrefoldedPhaseBias(
+    const GNode& convTransposeNode, const TensorDesc& origFilterDesc, const Tensor& origFilterTensor,
+    int64_t groups, int64_t sh, int64_t sw, int64_t dh, int64_t dw, int64_t pt, int64_t pl, int32_t effOffsetX)
+{
+    const auto foldedOriDims = polyWeightDesc.GetOriginShape().GetDims();
+    if (foldedOriDims.size() != 5U || foldedOriDims[4] <= 0) {
+        return false;
+    }
+    const int64_t oriCin = groups * foldedOriDims[4];
+
+    std::vector<int32_t> origBiasBuf;
+    const int32_t* origBiasPtr = nullptr;
+    if (hasBias) {
+        auto biasIn = convTransposeNode.GetInDataNodesAndPortIndexs(BIAS_INDEX);
+        if (biasIn.first == nullptr) {
+            OP_LOGE(GetNodeType().GetString(), "Asymmetric A8W8 bias input has null producer.");
+            return false;
+        }
+        AscendString biasType;
+        if (biasIn.first->GetType(biasType) != GRAPH_SUCCESS ||
+            (biasType != "Const" && biasType != "Constant")) {
+            OP_LOGE(GetNodeType().GetString(),
+                    "Asymmetric A8W8 offline bias fold requires static Const bias, got op_type=%s.",
+                    biasType.GetString() == nullptr ? "<null>" : biasType.GetString());
+            return false;
+        }
+        TensorDesc origBiasDesc;
+        Tensor origBiasTensor;
+        if (biasIn.first->GetOutputDesc(biasIn.second, origBiasDesc) != GRAPH_SUCCESS ||
+            biasIn.first->GetAttr("value", origBiasTensor) != GRAPH_SUCCESS) {
+            OP_LOGE(GetNodeType().GetString(), "Failed to extract static Const bias tensor value.");
+            return false;
+        }
+        const Format biasFmt = origBiasDesc.GetFormat();
+        if (biasFmt != FORMAT_ND && biasFmt != FORMAT_NCHW && biasFmt != FORMAT_RESERVED) {
+            OP_LOGE(GetNodeType().GetString(),
+                    "Unsupported bias format=%d for asymmetric A8W8 offline bias fold.",
+                    static_cast<int>(biasFmt));
+            return false;
+        }
+        std::vector<int64_t> biasDims = origBiasDesc.GetShape().GetDims();
+        if (biasDims.empty() && (biasFmt == FORMAT_ND || biasFmt == FORMAT_RESERVED)) {
+            biasDims = origBiasDesc.GetOriginShape().GetDims();
+        }
+        const size_t expectedBytes = static_cast<size_t>(oriCin) * sizeof(int32_t);
+        if (origBiasDesc.GetDataType() != DT_INT32 || biasDims.size() != 1U || biasDims[0] != oriCin ||
+            origBiasTensor.GetData() == nullptr || origBiasTensor.GetSize() != expectedBytes) {
+            OP_LOGE(GetNodeType().GetString(),
+                    "Invalid static Const bias for asymmetric A8W8 fold: expected 1D INT32[%ld] (%zu B), got %zu B.",
+                    static_cast<long>(oriCin), expectedBytes, origBiasTensor.GetSize());
+            return false;
+        }
+        origBiasBuf.resize(static_cast<size_t>(oriCin));
+        std::memcpy(origBiasBuf.data(), origBiasTensor.GetData(), expectedBytes);
+        origBiasPtr = origBiasBuf.data();
+    }
+
+    return FoldAsymPhaseBiasConst(origFilterDesc, origFilterTensor, origBiasPtr, groups, sh, sw, dh, dw, pt, pl,
+                                  effOffsetX, polyBiasDesc, polyBiasTensor);
 }
 
 bool Conv2DTransposeFixpipeFusionPass::CreateFoldedConstNode(EsGraphBuilder& builder, const TensorDesc& constDesc,
@@ -1837,8 +2102,25 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                                                  extendConvTransposeNode, FILTER_INDEX) != GRAPH_SUCCESS,
                 OP_LOGE(GetNodeType().GetString(), "Add edge for filter failed."), return nullptr);
 
-    // optional bias and scale producers: scale comes from the rebuilt SetM1Dequant or the boundary input
-    if (hasBias) {
+    // optional bias and scale producers:
+    // - when usePrefoldedPhaseBias is true, materialize a fresh internal Const [g][p][cin_g]
+    //   and wire it to BIAS_INDEX even if original hasBias == false (if hasBias == true, the
+    //   unused boundary input iBias cleanly detaches the old edge without mutating shared Consts);
+    // - scale comes from the rebuilt SetM1Dequant or the boundary input.
+    if (usePrefoldedPhaseBias) {
+        EsTensorHolder foldedBiasOutput;
+        OP_CHECK_IF(!CreateFoldedConstNode(builder, polyBiasDesc, polyBiasTensor,
+                                           nodeNamePrefix + "_PolyphaseBiasConst", foldedBiasOutput),
+                    OP_LOGE(GetNodeType().GetString(), "Create folded polyphase bias Const node failed."),
+                    return nullptr);
+        auto* biasProducer = foldedBiasOutput.GetProducer();
+        OP_CHECK_IF(biasProducer == nullptr, OP_LOGE(GetNodeType().GetString(), "Get folded bias producer failed."),
+                    return nullptr);
+        OP_CHECK_IF(ge::es::AddEdgeAndUpdatePeerDesc(*innerGraph, *biasProducer,
+                                                     foldedBiasOutput.GetProducerOutIndex(), extendConvTransposeNode,
+                                                     BIAS_INDEX) != GRAPH_SUCCESS,
+                    OP_LOGE(GetNodeType().GetString(), "Add edge for folded bias failed."), return nullptr);
+    } else if (hasBias) {
         auto* biasProducer = iBias.GetProducer();
         OP_CHECK_IF(biasProducer == nullptr, OP_LOGE(GetNodeType().GetString(), "Get bias producer failed."),
                     return nullptr);
@@ -1884,11 +2166,12 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                             FIXED_SHIFT_VALUE_INT8;
     }
     // the fp32 bias keeps its dtype on the bias input of ExtendConvTranspose (migrated from the
-    // original fixpipe pass)
-    int64_t keepBiasDtype = (hasBias && biasDesc.GetDataType() == ge::DT_FLOAT) ? 1 : 0;
+    // original fixpipe pass); prefolded phase bias is always DT_INT32
+    int64_t keepBiasDtype = (!usePrefoldedPhaseBias && hasBias && biasDesc.GetDataType() == ge::DT_FLOAT) ? 1 : 0;
     // the dual output flag of ExtendConvTransposeV2 (migrated from the updated fixpipe pass)
     bool dualOutputAttr = true;
     int64_t polyWeightLayoutAttr = CONVT52_WEIGHT_LAYOUT_POLYPHASE;
+    int64_t prefoldedBiasAttr = CONVT52_PREFOLDED_PHASE_BIAS_ENABLED;
     OP_CHECK_IF(extendConvTransposeNode.SetAttr("strides", convBpAttr.strides) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("pads", convBpAttr.pads) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("dilations", convBpAttr.dilations) != GRAPH_SUCCESS ||
@@ -1902,6 +2185,9 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                     extendConvTransposeNode.SetAttr("_keep_dtype", keepBiasDtype) != GRAPH_SUCCESS ||
                     (usePolyphaseWeightFold &&
                      extendConvTransposeNode.SetAttr(CONVT52_WEIGHT_LAYOUT_ATTR, polyWeightLayoutAttr) !=
+                         GRAPH_SUCCESS) ||
+                    (usePrefoldedPhaseBias &&
+                     extendConvTransposeNode.SetAttr(CONVT52_PREFOLDED_PHASE_BIAS_ATTR, prefoldedBiasAttr) !=
                          GRAPH_SUCCESS) ||
                     (isDualOutput && extendConvTransposeNode.SetAttr("dual_output", dualOutputAttr) != GRAPH_SUCCESS),
                 OP_LOGE(GetNodeType().GetString(), "Set attrs for ExtendConvTranspose failed."), return nullptr);
@@ -2036,6 +2322,7 @@ Status Conv2DTransposeFixpipeFusionPass::Run(GraphPtr& graph, CustomPassContext&
         }
         if (outputCase != Conv2DTransposeFixpipeFusion::OutputCase::SINGLE) {
             usePolyphaseWeightFold = false;
+            usePrefoldedPhaseBias = false;
             hasRearrangeWeight = NeedRearrangeWeightNode();
         }
 

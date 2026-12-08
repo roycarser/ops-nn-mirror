@@ -68,6 +68,7 @@ constexpr uint32_t CONV52_FLAG_EN_RELU = 1U << 14;
 constexpr uint32_t CONV52_FLAG_OUT_NDHWC = 1U << 15;
 constexpr uint32_t CONV52_FLAG_PER_PHASE_W = 1U << 16;
 constexpr uint32_t CONV52_FLAG_POLYPHASE_WEIGHT = 1U << 18;
+constexpr uint32_t CONV52_FLAG_PREFOLDED_PHASE_BIAS = 1U << 19;
 
 using ActT = DTYPE_X;
 using WgtT = DTYPE_FILTER;
@@ -357,14 +358,6 @@ __aicore__ inline void CopyUbToL1(uint32_t l1ByteOff, uint32_t ubByteOff, uint32
     DataCopy(dst, src, p);
 }
 
-__aicore__ inline void CopyL1ToUb(uint32_t ubByteOff, uint32_t l1ByteOff, uint32_t byteLen)
-{
-    LocalTensor<uint8_t> dst(TPosition::VECOUT, ubByteOff, 262144U);
-    LocalTensor<uint8_t> src(TPosition::A1, l1ByteOff, 1048576U);
-    DataCopyParams p(1, static_cast<uint16_t>(byteLen / 32U), 0, 0);
-    DataCopy(dst, src, p);
-}
-
 template <typename BType>
 __aicore__ inline void CopyL1ToBT(uint32_t btByteOff, uint32_t l1ByteOff, uint32_t elemCount, uint8_t fixShiftVal)
 {
@@ -473,21 +466,6 @@ __aicore__ inline void FixpipeL0cToUb(
         static_cast<uint64_t>(qMode), preReluMode, false, nz2ndEn,
         static_cast<uint64_t>(QuantMode_post::NoConv), 0, false, false, 0,
         false, false, false, false, false, nz2dnEn);
-}
-
-// Raw int32 L0C -> UB (NoQuant, NZ2ND) for exact asymmetric A8W8 (offset_x != 0) weight-sum computation
-__aicore__ inline void FixpipeL0cToUbI32(
-    __ubuf__ int32_t* dstUb, uint32_t l0COff32,
-    uint16_t nSize, uint16_t mSize, uint16_t dstStride, uint16_t srcStride)
-{
-    copy_matrix_cc_to_ub(
-        dstUb,
-        reinterpret_cast<__cc__ int32_t*>(static_cast<uintptr_t>(l0COff32 * 4U)),
-        nSize, mSize, dstStride, srcStride,
-        0, 0, 0, 0U,
-        static_cast<uint64_t>(QuantMode_t::NoQuant), 0U, false, /*nz2ndEn=*/true,
-        static_cast<uint64_t>(QuantMode_post::NoConv), 0, false, false, 0,
-        false, false, false, false, false, /*nz2dnEn=*/false);
 }
 
 // Instantiate static (-DFORCE_TILING_CONST_PROPAGATION) & dynamic runners from one source file

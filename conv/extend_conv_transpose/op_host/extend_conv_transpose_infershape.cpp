@@ -45,6 +45,7 @@ constexpr size_t kConv2DDilationsIdx = 2;
 
 const char* const FIXED_SHIFT_VALUE = "fixed_shift_value";
 const char* const CONVT52_WEIGHT_LAYOUT = "_convt52_weight_layout";
+const char* const CONVT52_PREFOLDED_PHASE_BIAS = "_convt52_prefolded_phase_bias";
 } // namespace
 
 namespace Ops {
@@ -395,7 +396,8 @@ IMPL_OP_INFERSHAPE(ExtendConvTranspose)
     .InferDataType(Ops::NN::Conv::InferDataTypeForConvTransposeV2)
     .InputsDataDependency({0})
     .PrivateAttr(FIXED_SHIFT_VALUE, static_cast<int64_t>(0))
-    .PrivateAttr(CONVT52_WEIGHT_LAYOUT, static_cast<int64_t>(0));
+    .PrivateAttr(CONVT52_WEIGHT_LAYOUT, static_cast<int64_t>(0))
+    .PrivateAttr(CONVT52_PREFOLDED_PHASE_BIAS, static_cast<int64_t>(0));
 
 } // namespace NN
 } // namespace Ops

@@ -47,8 +47,9 @@ constexpr size_t kScaleInputIdx = 4;
 constexpr size_t kOffsetXAttrIdx = 6;
 constexpr size_t kFixedShiftValAttrIdx = 10;
 constexpr size_t kWeightLayoutAttrIdx = 11;
+constexpr size_t kPrefoldedPhaseBiasAttrIdx = 12;
 
-constexpr uint32_t kL1UsableBytes = 1008U * 1024U; // Top 16 KiB reserved for bias/scale/zero/offsetX scratch
+constexpr uint32_t kL1UsableBytes = 1008U * 1024U; // Top 16 KiB reserved for bias/scale/zero scratch
 constexpr uint8_t kDefaultFixedShiftA16W16 = 42U;
 constexpr uint8_t kDefaultFixedShiftA16W8 = 13U;
 constexpr int64_t kMinFixedShiftA16W16 = 34;
@@ -240,7 +241,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     if (!in.isPolyphaseWeight || in.coreCap == 0U || in.batch == 0U || in.depth == 0U || in.oriGroups == 0U ||
         in.oriCout == 0U || in.oriCin == 0U || in.ho == 0U || in.wo == 0U ||
         in.hi == 0U || in.wi == 0U || in.hk == 0U || in.wk == 0U ||
-        in.sh == 0U || in.sw == 0U || in.dh == 0U || in.dw == 0U ||
+        in.sh == 0U || in.sw == 0U || in.sh > 64U || in.sw > 64U ||
+        static_cast<uint64_t>(in.sh) * in.sw > 256ULL ||
+        in.dh == 0U || in.dw == 0U ||
         (in.oriCout % in.oriGroups != 0U) || (in.oriCin % in.oriGroups != 0U)) {
         return false;
     }
@@ -249,6 +252,15 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     const uint32_t xB = in.xBytes;
     const uint32_t wB = in.wBytes;
     const uint32_t yB = in.yBytes;
+    const int32_t effOffsetX = static_cast<int32_t>(static_cast<int8_t>(in.offsetX));
+    const bool isA8W8 = (xB == 1U && wB == 1U);
+    const bool needPrefoldedBias = isA8W8 && (effOffsetX != 0) && (static_cast<uint64_t>(in.sh) * in.sw > 1ULL);
+    if (needPrefoldedBias != in.prefoldedPhaseBias) {
+        return false;
+    }
+    if (in.prefoldedPhaseBias && !in.hasBias) {
+        return false;
+    }
     const bool isA16W8 = (xB == 2U && wB == 1U);
     const uint32_t c0A = (xB == 2U) ? 16U : 32U;
     const uint32_t c0B = (wB == 2U) ? 16U : 32U;
@@ -656,13 +668,6 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
         const uint64_t minAllPhW = static_cast<uint64_t>(k1Tot) * (ubFixAlign / 16U) * 512ULL;
         if (minAllPhW + minAReserve > kL1UsableBytes) {
             perPhaseW = true;
-        }
-    }
-    // Reject extreme A8W8 offset_x != 0 cout exceeding 1008 KiB / 64 online scratch cap
-    if (in.offsetX != 0 && (xB == 1U && wB == 1U)) {
-        if ((engineId == ENGINE_C_SUBPIXEL || engineId == ENGINE_D_POLYPHASE) && !phasePackAllN &&
-            static_cast<uint64_t>(coutAlign) * 64ULL > kL1UsableBytes) {
-            return false;
         }
     }
     // Guard Engine B excess left/right padding where Load3D input columns become empty
@@ -1133,6 +1138,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     if (perPhaseW) {
         flags |= FLAG_PER_PHASE_W;
     }
+    if (in.prefoldedPhaseBias) {
+        flags |= FLAG_PREFOLDED_PHASE_BIAS;
+    }
 
     // 12. Populate flat 512-byte ExtendConvTransposeTilingData
     td.set_core_num(coreNum);
@@ -1181,7 +1189,7 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     td.set_max_halo_bot(maxHaloBot);
     td.set_quant_mode(in.quantMode);
     td.set_fixed_shift_val(NormalizeFixedShiftVal(xB, wB, static_cast<int64_t>(in.fixedShiftVal)));
-    td.set_offset_x(in.offsetX);
+    td.set_offset_x(effOffsetX);
     td.set_m_split_gran(mSplitGran);
 
     uint64_t phLo[kMaxFastPhases] = {0ULL};
@@ -1266,6 +1274,7 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
     const auto* attrs = context->GetAttrs();
     int32_t offsetX = 0;
     int64_t weightLayout = 0;
+    int64_t prefoldedPhaseBiasAttr = 0;
     const int64_t rawShiftVal =
         (attrs != nullptr && attrs->GetAttrPointer<int64_t>(kFixedShiftValAttrIdx) != nullptr)
             ? *(attrs->GetAttrPointer<int64_t>(kFixedShiftValAttrIdx))
@@ -1279,6 +1288,12 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
             const auto* layoutPtr = attrs->GetAttrPointer<int64_t>(kWeightLayoutAttrIdx);
             if (layoutPtr != nullptr) {
                 weightLayout = *layoutPtr;
+            }
+        }
+        if (attrs->GetAttrNum() > kPrefoldedPhaseBiasAttrIdx) {
+            const auto* prefoldPtr = attrs->GetAttrPointer<int64_t>(kPrefoldedPhaseBiasAttrIdx);
+            if (prefoldPtr != nullptr) {
+                prefoldedPhaseBiasAttr = *prefoldPtr;
             }
         }
     }
@@ -1298,6 +1313,44 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
                                       "FRACTAL_Z), got layout=%ld format=%d.",
                                       static_cast<long>(weightLayout), static_cast<int>(filterPrimaryFmt)),
                 return ge::GRAPH_FAILED);
+    // For asymmetric A8W8 (offset_x != 0, stride > 1), require offline prefolded per-phase INT32 bias
+    // [sH * sW * oriCin] with marker _convt52_prefolded_phase_bias == 1 (fail-closed otherwise).
+    OP_CHECK_IF(runInfo.stride_h <= 0 || runInfo.stride_w <= 0 || runInfo.stride_h > 64 || runInfo.stride_w > 64 ||
+                    static_cast<int64_t>(runInfo.stride_h) * static_cast<int64_t>(runInfo.stride_w) > 256,
+                CUBE_INNER_ERR_REPORT(opName, "Unsupported stride %dx%d for Chip 52 ExtendConvTranspose.",
+                                      runInfo.stride_h, runInfo.stride_w),
+                return ge::GRAPH_FAILED);
+    const int64_t nPhasesChk = static_cast<int64_t>(runInfo.stride_h) * static_cast<int64_t>(runInfo.stride_w);
+    const bool needPrefoldedBias =
+        (runInfo.a_dtype_bytes == 1 && runInfo.b_dtype_bytes == 1 && offsetX != 0 && nPhasesChk > 1);
+    OP_CHECK_IF(needPrefoldedBias && (prefoldedPhaseBiasAttr != 1 || !hasBias),
+                CUBE_INNER_ERR_REPORT(opName,
+                                      "Asymmetric A8W8 (offset_x=%d, stride=%dx%d) requires offline prefolded "
+                                      "phase bias (_convt52_prefolded_phase_bias=1 and bias input).",
+                                      offsetX, runInfo.stride_h, runInfo.stride_w),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(!needPrefoldedBias && prefoldedPhaseBiasAttr != 0,
+                CUBE_INNER_ERR_REPORT(opName,
+                                      "Unexpected _convt52_prefolded_phase_bias=%ld for non-asymmetric/s=1 case.",
+                                      static_cast<long>(prefoldedPhaseBiasAttr)),
+                return ge::GRAPH_FAILED);
+    if (needPrefoldedBias) {
+        const auto* biasDesc = context->GetOptionalInputDesc(kBiasInputIdx);
+        OP_CHECK_IF(biasDesc == nullptr || biasDesc->GetDataType() != ge::DT_INT32,
+                    CUBE_INNER_ERR_REPORT(opName, "Prefolded phase bias must have dtype DT_INT32."),
+                    return ge::GRAPH_FAILED);
+        const auto& bStore = biasShape->GetStorageShape();
+        OP_CHECK_IF(runInfo.dedx_cin <= 0 ||
+                        static_cast<int64_t>(runInfo.dedx_cin) > (std::numeric_limits<int64_t>::max() / nPhasesChk),
+                    CUBE_INNER_ERR_REPORT(opName, "Prefolded phase bias length overflows int64."),
+                    return ge::GRAPH_FAILED);
+        const int64_t expectedBiasLen = nPhasesChk * static_cast<int64_t>(runInfo.dedx_cin);
+        OP_CHECK_IF(bStore.GetDimNum() != 1U || bStore.GetDim(0) != expectedBiasLen,
+                    CUBE_INNER_ERR_REPORT(opName,
+                                          "Invalid prefolded phase bias length: expected [%ld], got dimNum=%zu.",
+                                          static_cast<long>(expectedBiasLen), bStore.GetDimNum()),
+                    return ge::GRAPH_FAILED);
+    }
     const auto* filterShape = context->GetInputShape(kFilterInputIdx);
     OP_CHECK_IF(filterShape == nullptr, CUBE_INNER_ERR_REPORT(opName, "filter shape is null."),
                 return ge::GRAPH_FAILED);
@@ -1347,6 +1400,7 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
     hostIn.wBytes = static_cast<uint32_t>(runInfo.b_dtype_bytes);
     hostIn.yBytes = static_cast<uint32_t>(runInfo.c_dtype_bytes);
     hostIn.isPolyphaseWeight = true;
+    hostIn.prefoldedPhaseBias = needPrefoldedBias;
     hostIn.isOutNdhwc = isOutNdhwc;
     hostIn.hasBias = hasBias;
     hostIn.enRelu = (runInfo.enRelu0 != 0U);

@@ -49,6 +49,7 @@ enum ConvT52Flags : uint32_t {
     FLAG_OUT_NDHWC = 1U << 15,
     FLAG_PER_PHASE_W = 1U << 16,
     FLAG_POLYPHASE_WEIGHT = 1U << 18,
+    FLAG_PREFOLDED_PHASE_BIAS = 1U << 19,
 };
 
 struct ConvT52HostInput {
@@ -76,6 +77,7 @@ struct ConvT52HostInput {
     uint32_t wBytes = 2U;
     uint32_t yBytes = 2U;
     bool isPolyphaseWeight = true;
+    bool prefoldedPhaseBias = false;
     bool isOutNdhwc = false;
     bool hasBias = false;
     bool enRelu = false;

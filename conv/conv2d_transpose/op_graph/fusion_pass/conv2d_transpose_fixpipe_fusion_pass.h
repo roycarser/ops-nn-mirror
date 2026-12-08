@@ -61,6 +61,9 @@ constexpr int64_t FIXED_SHIFT_VALUE_INT8 = 13;
 // Chip 52 offline Polyphase-Native Fractal weight layout marker (ExtendConvTranspose PrivateAttr idx 11)
 constexpr char const* CONVT52_WEIGHT_LAYOUT_ATTR = "_convt52_weight_layout";
 constexpr int64_t CONVT52_WEIGHT_LAYOUT_POLYPHASE = 1;
+// Chip 52 offline A8W8 offset_x != 0 per-phase bias fold marker (ExtendConvTranspose PrivateAttr idx 12)
+constexpr char const* CONVT52_PREFOLDED_PHASE_BIAS_ATTR = "_convt52_prefolded_phase_bias";
+constexpr int64_t CONVT52_PREFOLDED_PHASE_BIAS_ENABLED = 1;
 
 // RearrangeA16W8WeightFzOp input "x" is at index 0
 constexpr int32_t REARRANGE_INPUT_X_INDEX = 0;
@@ -207,6 +210,9 @@ private:
     // Reshape/TransposeD/ReFormat chain), fold into [G*K1_tot, N1_G, 16, C0_B] FRACTAL_Z bytes,
     // and materialize as an independent Const node inside the Replacement subgraph.
     bool PreparePolyphaseWeightFold(const ge::GNode& convTransposeNode);
+    bool PreparePrefoldedPhaseBias(const ge::GNode& convTransposeNode, const ge::TensorDesc& origFilterDesc,
+                                   const ge::Tensor& origFilterTensor, int64_t groups, int64_t sh, int64_t sw,
+                                   int64_t dh, int64_t dw, int64_t pt, int64_t pl, int32_t effOffsetX);
     bool CreateFoldedConstNode(ge::es::EsGraphBuilder& builder, const ge::TensorDesc& constDesc,
                                const ge::Tensor& constTensor, const std::string& nodeName,
                                ge::es::EsTensorHolder& constOutput);
@@ -262,10 +268,13 @@ private:
     // are read), the RearrangeA16W8WeightFzOp host node is rebuilt in the replacement graph
     bool hasRearrangeWeight = false;
 
-    // Chip 52 single-output offline Polyphase-Native Fractal weight folding state
+    // Chip 52 single-output offline Polyphase-Native Fractal weight & A8W8 phase-bias folding state
     bool usePolyphaseWeightFold = false;
     ge::TensorDesc polyWeightDesc;
     ge::Tensor polyWeightTensor;
+    bool usePrefoldedPhaseBias = false;
+    ge::TensorDesc polyBiasDesc;
+    ge::Tensor polyBiasTensor;
 
     // 9-bit encoded requant zero point ((zp & 0x1FF)) for the rebuilt SetM1Dequant offset
     // attr (resolved by ResolveRequantOffset before the replacement changes the graph), the

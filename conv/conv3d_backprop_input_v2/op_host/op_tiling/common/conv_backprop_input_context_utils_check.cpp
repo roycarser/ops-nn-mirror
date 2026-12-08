@@ -821,7 +821,8 @@ bool CheckTranspose(const char* opName, const gert::TilingContext* context)
     return true;
 }
 
-bool CheckBiasParams(gert::TilingContext* context, const OtherParams& otherParams)
+bool CheckBiasParams(gert::TilingContext* context, const Conv3dBpInputV2RunInfo& runInfoV2,
+                     const optiling::OpTypeV2 opType, const OtherParams& otherParams)
 {
     if (!IsArchAfter35(context)) {
         return true;
@@ -847,11 +848,47 @@ bool CheckBiasParams(gert::TilingContext* context, const OtherParams& otherParam
             FormatString("bias has incorrect shape dim %zu, should be 1D tensor", storageShape.GetDimNum()).c_str()),
         return false);
 
+    constexpr size_t kConvT52PrefoldedPhaseBiasAttrIdx = 12;
+    constexpr int64_t kConvT52MaxStride = 64;
+    constexpr int64_t kConvT52MaxPhases = 256;
+    int64_t expectedBiasCin = otherParams.c_shape.c;
+    if (IsSocVersionFuse(context) && opType == optiling::OpTypeV2::kExtendConvTranspose) {
+        const auto* attrs = context->GetAttrs();
+        if (attrs != nullptr && attrs->GetAttrNum() > kConvT52PrefoldedPhaseBiasAttrIdx) {
+            const auto* prefoldPtr = attrs->GetAttrPointer<int64_t>(kConvT52PrefoldedPhaseBiasAttrIdx);
+            if (prefoldPtr != nullptr && *prefoldPtr != 0) {
+                OP_CHECK_IF(*prefoldPtr != 1,
+                            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                                op_name, "biasCin", std::to_string(storageShape.GetDim(0)),
+                                "_convt52_prefolded_phase_bias must be 0 or 1"),
+                            return false);
+                const int64_t sh = static_cast<int64_t>(runInfoV2.stride_h);
+                const int64_t sw = static_cast<int64_t>(runInfoV2.stride_w);
+                OP_CHECK_IF(
+                    sh <= 0 || sw <= 0 || sh > kConvT52MaxStride || sw > kConvT52MaxStride ||
+                        sh * sw <= 1 || sh * sw > kConvT52MaxPhases ||
+                        otherParams.a_dtype != ge::DT_INT8 || otherParams.b_dtype != ge::DT_INT8,
+                    OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                        op_name, "biasCin", std::to_string(storageShape.GetDim(0)),
+                        "_convt52_prefolded_phase_bias=1 requires A8W8 with 1 < stride_h * stride_w <= 256"),
+                    return false);
+                const int64_t nPhases = sh * sw;
+                OP_CHECK_IF(otherParams.c_shape.c <= 0 || otherParams.c_shape.c > (INT64_MAX / nPhases),
+                            OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
+                                op_name, "biasCin", std::to_string(storageShape.GetDim(0)),
+                                "prefolded phase bias length overflows int64"),
+                            return false);
+                expectedBiasCin = nPhases * otherParams.c_shape.c;
+            }
+        }
+    }
+
     int64_t biasCin = storageShape.GetDim(0);
-    OP_CHECK_IF(biasCin != otherParams.c_shape.c,
+    OP_CHECK_IF(biasCin != expectedBiasCin,
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                     op_name, "biasCin", std::to_string(biasCin),
-                    FormatString("bias shape[0] should be equal to dedx_cin[%d]", otherParams.c_shape.c).c_str()),
+                    FormatString("bias shape[0] should be equal to expected[%ld]", static_cast<long>(expectedBiasCin))
+                        .c_str()),
                 return false);
 
     ge::DataType biasDtype = biasDesc->GetDataType();
