@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
@@ -10,106 +10,89 @@
 
 /*!
  * \file extend_conv_transpose.h
- * \brief
+ * \brief Host tiling constants and planner declarations for Chip 52 ExtendConvTranspose.
  */
 #ifndef EXTEND_CONV_TRANSPOSE_TILING_ADVANCE_H
 #define EXTEND_CONV_TRANSPOSE_TILING_ADVANCE_H
 
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_fullLoad_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_inner_product_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_kernel_split_fullLoad_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_kernel_split_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_small_kernel_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch35/conv3d_backprop_input_v2_small_shape_tiling.h"
-#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/arch51/conv3d_backprop_input_v2_inner_product_tiling_arch51.h"
+#include <cstdint>
+#include "exe_graph/runtime/tiling_context.h"
+#include "conv/common/op_host/op_tiling/conv_platform_util.h"
+#include "conv/conv3d_backprop_input_v2/op_host/op_tiling/common/conv_backprop_input_context_utils.h"
+#include "extend_conv_transpose_tiling_data.h"
 
 namespace Ops {
 namespace NN {
 namespace Conv {
 
-class ExtendConvTransposeTiling : public Conv3DDXV2InnerProductTiling {
-public:
-    explicit ExtendConvTransposeTiling(gert::TilingContext* context) : Conv3DDXV2InnerProductTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeTiling() override = default;
+enum ConvT52Engine : uint32_t {
+    ENGINE_A_GEMM_1X1_S1 = 0U,
+    ENGINE_B_CONV_S1 = 1U,
+    ENGINE_C_SUBPIXEL = 2U,
+    ENGINE_D_POLYPHASE = 3U,
 };
 
-class ExtendConvTransposeSmallKernelTiling : public Conv3DDXV2SmallKernelTiling {
-public:
-    explicit ExtendConvTransposeSmallKernelTiling(gert::TilingContext* context) : Conv3DDXV2SmallKernelTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeSmallKernelTiling() override = default;
+enum ConvT52Flags : uint32_t {
+    FLAG_USE_PACK_H = 1U << 0,
+    FLAG_USE_UNIT_FLAG = 1U << 1,
+    FLAG_STACK_BATCHES = 1U << 2,
+    FLAG_WEIGHT_IN_L1 = 1U << 3,
+    FLAG_PHASE_PACK_ALL_N = 1U << 4,
+    FLAG_A16W8_FZ = 1U << 5,
+    FLAG_DIRECT_BULK_W = 1U << 6,
+    FLAG_PAD_COUT_C1A = 1U << 7,
+    FLAG_DOUBLE_BUF_L1A = 1U << 8,
+    FLAG_USE_L1_BANK_HALF = 1U << 9,
+    FLAG_ENGINE_B_FLAT_M = 1U << 10,
+    FLAG_HAS_EMPTY_PHASE = 1U << 11,
+    FLAG_HAS_NEG_QW = 1U << 12,
+    FLAG_HAS_BIAS = 1U << 13,
+    FLAG_EN_RELU = 1U << 14,
+    FLAG_OUT_NDHWC = 1U << 15,
+    FLAG_PER_PHASE_W = 1U << 16,
+    FLAG_GROUP_TAIL = 1U << 17,
 };
 
-class ExtendConvTransposeSmallShapeTiling : public Conv3DDXV2SmallShapeTiling {
-public:
-    explicit ExtendConvTransposeSmallShapeTiling(gert::TilingContext* context) : Conv3DDXV2SmallShapeTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeSmallShapeTiling() override = default;
+struct ConvT52HostInput {
+    uint32_t coreCap = 8U;
+    uint32_t batch = 1U;
+    uint32_t depth = 1U;
+    uint32_t oriGroups = 1U;
+    uint32_t oriCout = 16U;
+    uint32_t oriCin = 16U;
+    uint32_t enlarge = 1U;
+    uint32_t realG = 1U;
+    uint32_t ho = 1U;
+    uint32_t wo = 1U;
+    uint32_t hi = 1U;
+    uint32_t wi = 1U;
+    uint32_t hk = 1U;
+    uint32_t wk = 1U;
+    uint32_t sh = 1U;
+    uint32_t sw = 1U;
+    uint32_t dh = 1U;
+    uint32_t dw = 1U;
+    uint32_t pt = 0U;
+    uint32_t pb = 0U;
+    uint32_t pl = 0U;
+    uint32_t pr = 0U;
+    uint32_t xBytes = 2U;
+    uint32_t wBytes = 2U;
+    uint32_t yBytes = 2U;
+    bool isFilterFz = false;
+    bool isOutNdhwc = false;
+    bool hasBias = false;
+    bool enRelu = false;
+    uint32_t quantMode = 0U;
+    uint32_t fixedShiftVal = 42U;
+    int32_t offsetX = 0;
 };
 
-class ExtendConvTransposeFullLoadTiling : public Conv3DDXV2FullLoadTiling {
-public:
-    explicit ExtendConvTransposeFullLoadTiling(gert::TilingContext* context) : Conv3DDXV2FullLoadTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeFullLoadTiling() override = default;
-};
-
-class ExtendConvTransposeInnerProductTiling : public Conv3DDXV2InnerProductTiling {
-public:
-    explicit ExtendConvTransposeInnerProductTiling(gert::TilingContext* context) : Conv3DDXV2InnerProductTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeInnerProductTiling() override = default;
-};
-
-class ExtendConvTransposeInnerProductTilingArch51 : public Conv3DDXV2InnerProductTilingArch51 {
-public:
-    explicit ExtendConvTransposeInnerProductTilingArch51(gert::TilingContext* context)
-        : Conv3DDXV2InnerProductTilingArch51(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeInnerProductTilingArch51() override = default;
-};
-
-class ExtendConvTransposeKernelSplitTiling : public Conv3DDXV2KernelSplitTiling {
-public:
-    explicit ExtendConvTransposeKernelSplitTiling(gert::TilingContext* context) : Conv3DDXV2KernelSplitTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeKernelSplitTiling() override = default;
-};
-
-class ExtendConvTransposeKernelSplitFullLoadTiling : public Conv3DDXV2KernelSplitFullLoadTiling {
-public:
-    explicit ExtendConvTransposeKernelSplitFullLoadTiling(gert::TilingContext* context)
-        : Conv3DDXV2KernelSplitFullLoadTiling(context)
-    {
-        Reset();
-        opType_ = optiling::OpTypeV2::kExtendConvTranspose;
-    }
-    ~ExtendConvTransposeKernelSplitFullLoadTiling() override = default;
-};
+// Pure planner entry point (unit-testable and reusable across gert TilingContext & standalone tools).
+bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendConvTransposeTilingData& td);
 
 } // namespace Conv
 } // namespace NN
 } // namespace Ops
+
 #endif // EXTEND_CONV_TRANSPOSE_TILING_ADVANCE_H
