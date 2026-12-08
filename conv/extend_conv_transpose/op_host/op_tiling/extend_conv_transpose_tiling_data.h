@@ -72,7 +72,7 @@ TILING_DATA_FIELD_DEF(uint32_t, max_halo_bot);
 TILING_DATA_FIELD_DEF(uint32_t, quant_mode);
 TILING_DATA_FIELD_DEF(uint32_t, fixed_shift_val);
 TILING_DATA_FIELD_DEF(int32_t, offset_x);
-TILING_DATA_FIELD_DEF(uint32_t, reserved0);
+TILING_DATA_FIELD_DEF(uint32_t, m_split_gran);
 
 // Packed fastpath phase descriptors (sH * sW <= 16):
 //   ph_lo_P: sub_kh[7:0] | sub_kw[15:8] | sub_dilh[23:16] | sub_dilw[31:24] |

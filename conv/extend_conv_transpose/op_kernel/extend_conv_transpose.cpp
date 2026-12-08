@@ -112,7 +112,6 @@ struct ConvT52PhaseDesc {
 
 __aicore__ inline constexpr uint32_t AlignUp16(uint32_t x) { return (x + 15U) & ~15U; }
 __aicore__ inline constexpr uint32_t AlignUp32(uint32_t x) { return (x + 31U) & ~31U; }
-__aicore__ inline constexpr uint32_t AlignUp64(uint32_t x) { return (x + 63U) & ~63U; }
 __aicore__ inline constexpr uint32_t AlignUp256(uint32_t x) { return (x + 255U) & ~255U; }
 __aicore__ inline constexpr uint32_t OddBank256(uint32_t x)
 {
@@ -139,14 +138,6 @@ __aicore__ inline uint32_t ComputeLoad3dPadD(
     const uint32_t minOutH = (mStartPt + mExtension + outW - 1U) / outW;
     const uint32_t needH = minOutH + effFH - 1U;
     return (needH > l1H + padU) ? (needH - l1H - padU) : 0U;
-}
-__aicore__ inline void InitChip52SysSprs()
-{
-    set_atomic_none();
-    set_mask_norm();
-    const uint64_t prevCtrl = get_ctrl() & (1ULL << 48);
-    set_ctrl(0x1000000000000008ULL | prevCtrl);
-    set_st_atomic_cfg(0b00100100);
 }
 
 __aicore__ inline void SplitEven(uint32_t total, uint32_t parts, uint32_t idx, uint32_t& start, uint32_t& cnt)
@@ -381,9 +372,10 @@ __aicore__ inline void CopyL1ToBT(uint32_t btByteOff, uint32_t l1ByteOff, uint32
 {
     LocalTensor<int32_t> dst(TPosition::C2, btByteOff, 1024U);
     LocalTensor<BType> src(TPosition::A1, l1ByteOff, 1048576U / sizeof(BType));
-    // BT hardware requires 64B-aligned transfer length (matches upstream ops-nn DivCeil(bytes, 64) << 1).
-    const uint32_t srcBytes64 = AlignUp64(elemCount * static_cast<uint32_t>(sizeof(BType)));
-    DataCopyParams p(1, static_cast<uint16_t>(srcBytes64 / 32U), 0, 0);
+    // BT destination is 64B-aligned (16x32b): 4B bias (int32/float) copies 64B-aligned L1 blocks (even blockLen),
+    // while 2B bias (half) widens 2B->4B and copies 32B-aligned L1 blocks without over-reading L1 or over-writing BT.
+    const uint32_t srcBytes = AlignUp16(elemCount) * static_cast<uint32_t>(sizeof(BType));
+    DataCopyParams p(1, static_cast<uint16_t>(srcBytes / 32U), 0, 0);
     p.fixShiftVal = fixShiftVal;
     DataCopy(dst, src, p);
 }

@@ -21,7 +21,8 @@
 //   2. Ascend C VLOOPV2 hardware loop admission rules:
 //      - ONLY canonical `for (uint16_t i = 0; i < N; ++i)` loops (zero `while`, zero `?:`, zero runtime `if`
 //        inside loop bodies, nesting depth <= 3).
-//   3. Hardware 2-way interleaved store (StoreDist::DIST_INTLV_B16/B8) for sW = 2/4.
+//   3. Hardware 2-way interleaved store (StoreDist::DIST_INTLV_B16) for FP16 sW = 2/4 and
+//      Reg::Interleave<uint8_t> + StoreDist::DIST_NORM_B8 for INT8 sW = 2/4.
 
 using namespace AscendC;
 
