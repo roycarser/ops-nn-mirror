@@ -704,398 +704,69 @@ __simd_vf__ inline void VfPackH4Align(
 }
 
 // ============================================================================
-// ULTRA-FAST 256B VSEL On-Chip UB Repack for A16W8 FRACTAL_Z (25x faster than GSU!)
+// Compact Fractal Row/Block Copy Helpers for Small-Cin Phase-Packed N-Fusion
+// (Polyphase-Native Fractal -> N-packed L1; unified across A16W16 / A16W8 / A8W8)
 // ============================================================================
-// Compile-time tap-pair plan: eliminates ALL runtime branches inside VfRepackA16W8PhaseStatic!
-struct RepackTapPair {
-    uint32_t srcK0;
-    uint32_t srcK1;
-    uint32_t mode; // 0:(h0=0,h1=0), 1:(h0=0,h1=1 diff), 2:(h0=1,h1=0), 3:(h0=1,h1=1), 4:(h0=0,h1=1 same)
-};
-
-template <uint32_t kHkWk, uint32_t kHk, uint32_t kWk,
-          uint32_t kSubKh, uint32_t kSubKw, uint32_t kKhMax, uint32_t kStepKh,
-          uint32_t kKwMax, uint32_t kStepKw>
-__aicore__ constexpr RepackTapPair ComputeRepackPair(uint32_t targetPair)
+// Copy curC1 full 512B fractals (16 rows x 32B = 2 x 256B aligned vectors each).
+__simd_vf__ inline void VfCopyFractals512B(
+    __ubuf__ uint32_t* pDst, __ubuf__ uint32_t* pSrc,
+    const uint32_t curC1, const uint32_t dstC1StepU32, const uint32_t srcC1StepU32)
 {
-    uint32_t hasPending = 0U, pendSrcK = 0U, pendHalf = 0U, curPair = 0U;
-    for (uint32_t c1a = 0U; c1a < 2U; ++c1a) {
-        for (uint32_t th = 0U; th < kSubKh; ++th) {
-            const uint32_t kh = kKhMax - th * kStepKh;
-            const uint32_t revRow = (kHk - 1U - kh) * kWk;
-            for (uint32_t tw = 0U; tw < kSubKw; ++tw) {
-                const uint32_t kw = kKwMax - tw * kStepKw;
-                const uint32_t srcIdx = c1a * kHkWk + revRow + (kWk - 1U - kw);
-                const uint32_t curSrcK = srcIdx >> 1;
-                const uint32_t curHalf = srcIdx & 1U;
-                if (!hasPending) {
-                    pendSrcK = curSrcK;
-                    pendHalf = curHalf;
-                    hasPending = 1U;
-                } else {
-                    if (curPair == targetPair) {
-                        uint32_t m = 2U;
-                        if (pendHalf == 0U && curHalf == 1U) {
-                            m = (pendSrcK == curSrcK) ? 4U : 1U;
-                        } else if (pendHalf == 0U && curHalf == 0U) {
-                            m = 0U;
-                        } else if (pendHalf == 1U && curHalf == 1U) {
-                            m = 3U;
-                        }
-                        return {pendSrcK, curSrcK, m};
-                    }
-                    ++curPair;
-                    hasPending = 0U;
-                }
-            }
-        }
-    }
-    return {0U, 0U, 4U};
-}
-
-template <uint32_t PairIdx, uint32_t NumPairs,
-          uint32_t kHkWk, uint32_t kHk, uint32_t kWk,
-          uint32_t kSubKh, uint32_t kSubKw, uint32_t kKhMax, uint32_t kStepKh,
-          uint32_t kKwMax, uint32_t kStepKw>
-__simd_callee__ inline void EmitRepackPairs(
-    __ubuf__ int32_t* cDst, __ubuf__ int32_t* cSrc,
-    const uint32_t kStrideI32, const uint16_t vecsPerK16,
-    Reg::MaskReg& pmAll, Reg::MaskReg& pmEven16B)
-{
-    if constexpr (PairIdx < NumPairs) {
-        constexpr RepackTapPair kP = ComputeRepackPair<
-            kHkWk, kHk, kWk, kSubKh, kSubKw, kKhMax, kStepKh, kKwMax, kStepKw>(PairIdx);
-        __ubuf__ int32_t* pS0 = cSrc + kP.srcK0 * kStrideI32;
-        __ubuf__ int32_t* pS1 = cSrc + kP.srcK1 * kStrideI32;
-        __ubuf__ int32_t* pD  = cDst + PairIdx * kStrideI32;
-        Reg::RegTensor<int32_t> vE0, vO0, vD0;
-        if constexpr (kP.mode == 4U) {
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vE0, pmAll);
-            }
-        } else if constexpr (kP.mode == 1U) {
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, pS1 + off);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else if constexpr (kP.mode == 0U) {
-            Reg::UnalignRegForLoad u1;
-            __ubuf__ int32_t* p1Shift = pS1 - 4;
-            Reg::LoadUnAlignPre(u1, p1Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1Shift, 64U);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else if constexpr (kP.mode == 3U) {
-            Reg::UnalignRegForLoad u0;
-            __ubuf__ int32_t* p0Shift = pS0 + 4;
-            Reg::LoadUnAlignPre(u0, p0Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0Shift, 64U);
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, pS1 + off);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else {
-            Reg::UnalignRegForLoad u0, u1;
-            __ubuf__ int32_t* p0Shift = pS0 + 4;
-            __ubuf__ int32_t* p1Shift = pS1 - 4;
-            Reg::LoadUnAlignPre(u0, p0Shift);
-            Reg::LoadUnAlignPre(u1, p1Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0Shift, 64U);
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1Shift, 64U);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        }
-        EmitRepackPairs<PairIdx + 1U, NumPairs,
-            kHkWk, kHk, kWk, kSubKh, kSubKw, kKhMax, kStepKh, kKwMax, kStepKw>(
-            cDst, cSrc, kStrideI32, vecsPerK16, pmAll, pmEven16B);
-    }
-}
-
-// Static-constexpr full-phase worker (ONLY 4 args -> zero S88 collision, 1 VF call/phase, zero branches!)
-template <uint32_t kHkWk, uint32_t kHk, uint32_t kWk,
-          uint32_t kSubKh, uint32_t kSubKw, uint32_t kKhMax, uint32_t kStepKh,
-          uint32_t kKwMax, uint32_t kStepKw>
-__simd_vf__ inline void VfRepackA16W8PhaseStatic(
-    __ubuf__ int32_t* dstBase,
-    __ubuf__ int32_t* srcBase,
-    const uint32_t curC1,
-    const uint32_t curN1)
-{
-    constexpr uint32_t kNTaps = kSubKh * kSubKw;
     const uint16_t curC1_16 = static_cast<uint16_t>(curC1);
-    const uint16_t vecsPerK16 = static_cast<uint16_t>(curN1 * 2U);
-    const uint32_t kStrideI32 = curN1 * 128U;
-    const uint32_t dstStridePerC1 = kNTaps * kStrideI32;
-    const uint32_t srcStridePerC1 = kHkWk * kStrideI32;
-
-    Reg::MaskReg pmAll = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
-    Reg::MaskReg pmEven16B;
-    Reg::RegTensor<int32_t> rI, rFour, rZero, rBit;
-    Reg::Arange<int32_t>(rI, 0);
-    Reg::Duplicate(rFour, 4, pmAll);
-    Reg::Duplicate(rZero, 0, pmAll);
-    Reg::And(rBit, rI, rFour, pmAll);
-    Reg::Compare<int32_t, CMPMODE::EQ>(pmEven16B, rBit, rZero, pmAll);
-
+    Reg::MaskReg pmAll = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint32_t> v0, v1;
     for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-        __ubuf__ int32_t* cSrc = srcBase + static_cast<uint32_t>(c1) * srcStridePerC1;
-        __ubuf__ int32_t* cDst = dstBase + static_cast<uint32_t>(c1) * dstStridePerC1;
-        EmitRepackPairs<0U, kNTaps,
-            kHkWk, kHk, kWk, kSubKh, kSubKw, kKhMax, kStepKh, kKwMax, kStepKw>(
-            cDst, cSrc, kStrideI32, vecsPerK16, pmAll, pmEven16B);
+        __ubuf__ uint32_t* ps = pSrc + static_cast<uint32_t>(c1) * srcC1StepU32;
+        __ubuf__ uint32_t* pd = pDst + static_cast<uint32_t>(c1) * dstC1StepU32;
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(v0, ps);
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(v1, ps + 64U);
+        Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM_B32>(pd, v0, pmAll);
+        Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM_B32>(pd + 64U, v1, pmAll);
     }
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
 }
 
-// Mode-specialized multi-c1 pair worker for large kernels (kNTaps > 4, S08/S09/S10/G01/G02/G04/G14):
-// Uses aligned LoadAlign on modes 4/1/0/3 instead of unconditional 2x LoadUnAlign -> eliminates VLDAS stalls!
-template <uint32_t kHkWk, uint32_t kNTaps, uint32_t kHMode = 2U>
-__simd_vf__ inline void VfRepackA16W8PairMultiC1(
-    __ubuf__ int32_t* pDBase,
-    __ubuf__ int32_t* pS0Base,
-    __ubuf__ int32_t* pS1Base,
-    const uint32_t curC1,
-    const uint32_t curN1)
+// Copy 8/4/2/1 contiguous 32B fractal rows across curC1 outer blocks via 100% VLOOPV2-clean masked VLD/VST.
+// Zero runtime branches inside the VF loop -> compiles to a 2-instruction hardware VLOOPV2 (VLD + VST).
+template <Reg::MaskPattern kPat>
+__simd_vf__ inline void VfCopyRowsMask32B(
+    __ubuf__ uint32_t* pDst, __ubuf__ uint32_t* pSrc,
+    const uint32_t curC1, const uint32_t dstC1StepU32, const uint32_t srcC1StepU32)
 {
     const uint16_t curC1_16 = static_cast<uint16_t>(curC1);
-    const uint16_t vecsPerK16 = static_cast<uint16_t>(curN1 * 2U);
-    const uint32_t srcStep = kHkWk * curN1 * 128U;
-    const uint32_t dstStep = kNTaps * curN1 * 128U;
-
-    Reg::MaskReg pmAll = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
-    Reg::RegTensor<int32_t> vE0, vO0, vD0;
-
-    if constexpr (kHMode == 4U) {
-        for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-            __ubuf__ int32_t* p0 = pS0Base + static_cast<uint32_t>(c1) * srcStep;
-            __ubuf__ int32_t* pD = pDBase + static_cast<uint32_t>(c1) * dstStep;
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, p0 + off);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vE0, pmAll);
-            }
-        }
-    } else {
-        Reg::MaskReg pmEven16B;
-        Reg::RegTensor<int32_t> rI, rFour, rZero, rBit;
-        Reg::Arange<int32_t>(rI, 0);
-        Reg::Duplicate(rFour, 4, pmAll);
-        Reg::Duplicate(rZero, 0, pmAll);
-        Reg::And(rBit, rI, rFour, pmAll);
-        Reg::Compare<int32_t, CMPMODE::EQ>(pmEven16B, rBit, rZero, pmAll);
-
-        if constexpr (kHMode == 1U) {
-            for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-                __ubuf__ int32_t* p0 = pS0Base + static_cast<uint32_t>(c1) * srcStep;
-                __ubuf__ int32_t* p1 = pS1Base + static_cast<uint32_t>(c1) * srcStep;
-                __ubuf__ int32_t* pD = pDBase + static_cast<uint32_t>(c1) * dstStep;
-                for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                    const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                    Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, p0 + off);
-                    Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, p1 + off);
-                    Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                    Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-                }
-            }
-        } else if constexpr (kHMode == 0U) {
-            Reg::UnalignRegForLoad u1;
-            for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-                __ubuf__ int32_t* p0 = pS0Base + static_cast<uint32_t>(c1) * srcStep;
-                __ubuf__ int32_t* p1 = pS1Base + static_cast<uint32_t>(c1) * srcStep - 4;
-                __ubuf__ int32_t* pD = pDBase + static_cast<uint32_t>(c1) * dstStep;
-                Reg::LoadUnAlignPre(u1, p1);
-                for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                    const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                    Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, p0 + off);
-                    Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1, 64U);
-                    Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                    Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-                }
-            }
-        } else if constexpr (kHMode == 3U) {
-            Reg::UnalignRegForLoad u0;
-            for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-                __ubuf__ int32_t* p0 = pS0Base + static_cast<uint32_t>(c1) * srcStep + 4;
-                __ubuf__ int32_t* p1 = pS1Base + static_cast<uint32_t>(c1) * srcStep;
-                __ubuf__ int32_t* pD = pDBase + static_cast<uint32_t>(c1) * dstStep;
-                Reg::LoadUnAlignPre(u0, p0);
-                for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                    const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                    Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0, 64U);
-                    Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, p1 + off);
-                    Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                    Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-                }
-            }
-        } else {
-            Reg::UnalignRegForLoad u0, u1;
-            for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-                __ubuf__ int32_t* p0 = pS0Base + static_cast<uint32_t>(c1) * srcStep + 4;
-                __ubuf__ int32_t* p1 = pS1Base + static_cast<uint32_t>(c1) * srcStep - 4;
-                __ubuf__ int32_t* pD = pDBase + static_cast<uint32_t>(c1) * dstStep;
-                Reg::LoadUnAlignPre(u0, p0);
-                Reg::LoadUnAlignPre(u1, p1);
-                for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                    const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                    Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0, 64U);
-                    Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1, 64U);
-                    Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                    Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-                }
-            }
-        }
+    Reg::MaskReg pm = Reg::CreateMask<uint32_t, kPat>();
+    Reg::RegTensor<uint32_t> v;
+    for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
+        Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_NORM>(v, pSrc + static_cast<uint32_t>(c1) * srcC1StepU32);
+        Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM_B32>(pDst + static_cast<uint32_t>(c1) * dstC1StepU32, v, pm);
     }
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
 }
 
-// Branchless single-pair worker specialized by compile-time kHMode (zero runtime if / early return -> 100% VLOOPV2!):
-// kHMode: 0=(h0=0,h1=0), 1=(h0=0,h1=1 diff), 2=(h0=1,h1=0), 3=(h0=1,h1=1), 4=(identity copy)
-template <uint32_t kHMode>
-__simd_vf__ inline void VfRepackA16W8Pair(
-    __ubuf__ int32_t* pD,
-    __ubuf__ int32_t* pS0,
-    __ubuf__ int32_t* pS1,
-    const uint32_t vecsPerK)
+// Copy nRows (1..16) 16B A16W8 half-blocks (4 x uint32_t per 32B fractal row) across curC1B pairs.
+// Used for Engine D A16W8 phasePackAllN with bounding-box holes where src/dst half parities differ.
+__simd_vf__ inline void VfCopyA16W8HalfBlock16B(
+    __ubuf__ uint32_t* pDst, __ubuf__ uint32_t* pSrc,
+    const uint32_t curC1B, const uint32_t nRows,
+    const uint32_t dstC1StepU32, const uint32_t srcC1StepU32)
 {
-    const uint16_t vecsPerK16 = static_cast<uint16_t>(vecsPerK);
-    Reg::MaskReg pmAll = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
-    Reg::RegTensor<int32_t> vE0, vO0, vD0;
-
-    if constexpr (kHMode == 4U) {
-        for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-            const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-            Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-            Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vE0, pmAll);
-        }
-    } else {
-        Reg::MaskReg pmEven16B;
-        Reg::RegTensor<int32_t> rI, rFour, rZero, rBit;
-        Reg::Arange<int32_t>(rI, 0);
-        Reg::Duplicate(rFour, 4, pmAll);
-        Reg::Duplicate(rZero, 0, pmAll);
-        Reg::And(rBit, rI, rFour, pmAll);
-        Reg::Compare<int32_t, CMPMODE::EQ>(pmEven16B, rBit, rZero, pmAll);
-
-        if constexpr (kHMode == 1U) {
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, pS1 + off);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else if constexpr (kHMode == 0U) {
-            Reg::UnalignRegForLoad u1;
-            __ubuf__ int32_t* p1Shift = pS1 - 4;
-            Reg::LoadUnAlignPre(u1, p1Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vE0, pS0 + off);
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1Shift, 64U);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else if constexpr (kHMode == 3U) {
-            Reg::UnalignRegForLoad u0;
-            __ubuf__ int32_t* p0Shift = pS0 + 4;
-            Reg::LoadUnAlignPre(u0, p0Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0Shift, 64U);
-                Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vO0, pS1 + off);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        } else {
-            Reg::UnalignRegForLoad u0, u1;
-            __ubuf__ int32_t* p0Shift = pS0 + 4;
-            __ubuf__ int32_t* p1Shift = pS1 - 4;
-            Reg::LoadUnAlignPre(u0, p0Shift);
-            Reg::LoadUnAlignPre(u1, p1Shift);
-            for (uint16_t vi = 0; vi < vecsPerK16; ++vi) {
-                const uint32_t off = static_cast<uint32_t>(vi) * 64U;
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vE0, u0, p0Shift, 64U);
-                Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vO0, u1, p1Shift, 64U);
-                Reg::Select<int32_t>(vD0, vE0, vO0, pmEven16B);
-                Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(pD + off, vD0, pmAll);
-            }
-        }
-    }
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-}
-
-// Scatter 16B half-rows [0..cinG) from a single (c1_16, rev_hw) tap in A16W8 FZ into
-// dstRow = p * cinG .. (p+1)*cinG of a bounding-box (16, 32B) fractal (small-Cin A16W8 N-Fusion)
-__simd_vf__ inline void VfScatterA16W8Rows(
-    __ubuf__ uint32_t* dstFrac, const uint32_t dstHalf, const uint32_t dstRowBase,
-    __ubuf__ uint32_t* srcFrac, const uint32_t srcHalf, const uint32_t nRows)
-{
+    const uint16_t curC1_16 = static_cast<uint16_t>(curC1B);
     const uint16_t nRows16 = static_cast<uint16_t>(nRows);
-    __ubuf__ uint32_t* psBase = srcFrac + (srcHalf & 1U) * 4U;
-    __ubuf__ uint32_t* pdBase = dstFrac + dstRowBase * 8U + (dstHalf & 1U) * 4U;
     Reg::RegTensor<uint32_t> v;
     Reg::UnalignRegForLoad ul;
     Reg::UnalignRegForStore us;
-    for (uint16_t r = 0; r < nRows16; ++r) {
-        const uint32_t rowOff = static_cast<uint32_t>(r) * 8U;
-        __ubuf__ uint32_t* ps = psBase + rowOff;
-        __ubuf__ uint32_t* pd = pdBase + rowOff;
-        Reg::LoadUnAlignPre(ul, ps);
-        Reg::LoadUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(v, ul, ps, 4U);
-        Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd, v, us, 4U);
-        Reg::StoreUnAlignPost<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd, us, 0);
-    }
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-}
-
-// Batched multi-c1_32 + h0/h1 pair scatter for small-Cin A16W8 N-Fusion (4x-16x fewer VF calls, hides VLD->VST RAW!)
-// src and dst buffers are disjoint (0 vs 112 KiB) -> zero per-call LocalMemBar needed (V_MTE3 drains STQ).
-template <uint32_t kDstC1StepU32, uint32_t kSrcC1StepU32>
-__simd_vf__ inline void VfScatterA16W8PairC1(
-    __ubuf__ uint32_t* pDst0, __ubuf__ uint32_t* pSrc0,
-    __ubuf__ uint32_t* pDst1, __ubuf__ uint32_t* pSrc1,
-    const uint32_t curC1, const uint32_t nRows)
-{
-    const uint16_t curC1_16 = static_cast<uint16_t>(curC1);
-    const uint16_t nRows16 = static_cast<uint16_t>(nRows);
-    Reg::RegTensor<uint32_t> v0, v1;
-    Reg::UnalignRegForLoad ul0, ul1;
-    Reg::UnalignRegForStore us0, us1;
     for (uint16_t c1 = 0; c1 < curC1_16; ++c1) {
-        __ubuf__ uint32_t* ps0B = pSrc0 + static_cast<uint32_t>(c1) * kSrcC1StepU32;
-        __ubuf__ uint32_t* pd0B = pDst0 + static_cast<uint32_t>(c1) * kDstC1StepU32;
-        __ubuf__ uint32_t* ps1B = pSrc1 + static_cast<uint32_t>(c1) * kSrcC1StepU32;
-        __ubuf__ uint32_t* pd1B = pDst1 + static_cast<uint32_t>(c1) * kDstC1StepU32;
+        __ubuf__ uint32_t* psB = pSrc + static_cast<uint32_t>(c1) * srcC1StepU32;
+        __ubuf__ uint32_t* pdB = pDst + static_cast<uint32_t>(c1) * dstC1StepU32;
         for (uint16_t r = 0; r < nRows16; ++r) {
-            const uint32_t rowOff = static_cast<uint32_t>(r) * 8U;
-            __ubuf__ uint32_t* ps0 = ps0B + rowOff;
-            __ubuf__ uint32_t* ps1 = ps1B + rowOff;
-            __ubuf__ uint32_t* pd0 = pd0B + rowOff;
-            __ubuf__ uint32_t* pd1 = pd1B + rowOff;
-            Reg::LoadUnAlignPre(ul0, ps0);
-            Reg::LoadUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(v0, ul0, ps0, 4U);
-            Reg::LoadUnAlignPre(ul1, ps1);
-            Reg::LoadUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(v1, ul1, ps1, 4U);
-            Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd0, v0, us0, 4U);
-            Reg::StoreUnAlignPost<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd0, us0, 0);
-            Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd1, v1, us1, 4U);
-            Reg::StoreUnAlignPost<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd1, us1, 0);
+            __ubuf__ uint32_t* ps = psB + static_cast<uint32_t>(r) * 8U;
+            __ubuf__ uint32_t* pd = pdB + static_cast<uint32_t>(r) * 8U;
+            Reg::LoadUnAlignPre(ul, ps);
+            Reg::LoadUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(v, ul, ps, 4U);
+            Reg::StoreUnAlign<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd, v, us, 4U);
+            Reg::StoreUnAlignPost<uint32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pd, us, 0);
         }
     }
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
 }
 
 // Replicate small-Cin bias (int32) or scale (uint64) across nPhases into packed N-dim (Phase-Packed N-Fusion)

@@ -53,45 +53,6 @@ __aicore__ inline constexpr ConvT52PhaseDesc GetPhaseDescStatic()
     else if constexpr (P == 14U) return UnpackPhaseDesc(TilingT::ph_lo_14, TilingT::ph_hi_14, TilingT::ph_woff_14);
     else                         return UnpackPhaseDesc(TilingT::ph_lo_15, TilingT::ph_hi_15, TilingT::ph_woff_15);
 }
-
-template <typename TilingT, uint32_t P, uint32_t NPhases>
-__aicore__ inline void RepackA16W8AllPhasesStatic(
-    __ubuf__ uint8_t* ub0, uint32_t kUbSrcOff, uint32_t kUbDstOff,
-    uint32_t l1WBase, uint32_t c1Start, uint32_t curC1, uint32_t curN1)
-{
-    if constexpr (P < NPhases) {
-        constexpr ConvT52PhaseDesc pd = GetPhaseDescStatic<TilingT, P>();
-        if constexpr (pd.sub_kh > 0U && pd.sub_kw > 0U) {
-            constexpr uint32_t kHk = TilingT::hk;
-            constexpr uint32_t kWk = TilingT::wk;
-            constexpr uint32_t kHkWk = kHk * kWk;
-            constexpr uint32_t kNTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
-            if constexpr (kNTaps >= 2U && kNTaps <= 4U) {
-                VF_CALL<VfRepackA16W8PhaseStatic<
-                    kHkWk, kHk, kWk,
-                    pd.sub_kh, pd.sub_kw, pd.kh_max, pd.step_kh, pd.kw_max, pd.step_kw>>(
-                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbDstOff),
-                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff),
-                    curC1, curN1);
-            } else {
-                const uint32_t kStrideBytes = curN1 * 512U;
-                EmitRepackMultiC1Pairs<0U, kNTaps,
-                    kHkWk, kHk, kWk,
-                    pd.sub_kh, pd.sub_kw, pd.kh_max, pd.step_kh, pd.kw_max, pd.step_kw>(
-                    ub0, kUbSrcOff, kUbDstOff, kStrideBytes, curC1, curN1);
-            }
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            const uint32_t chunkOutBytes = curC1 * kNTaps * curN1 * 512U;
-            const uint32_t dstL1Off = l1WBase + pd.w_off_bytes + c1Start * kNTaps * curN1 * 512U;
-            CopyUbToL1(dstL1Off, kUbDstOff, chunkOutBytes);
-            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-        }
-        RepackA16W8AllPhasesStatic<TilingT, P + 1U, NPhases>(
-            ub0, kUbSrcOff, kUbDstOff, l1WBase, c1Start, curC1, curN1);
-    }
-}
 #endif
 
 template <typename TilingT>
@@ -165,7 +126,6 @@ __aicore__ inline void CT_RUNNER_NAME(
     CT_CONST bool hasBias = (flags & CONV52_FLAG_HAS_BIAS) != 0U;
     CT_CONST bool enRelu = (flags & CONV52_FLAG_EN_RELU) != 0U;
     CT_CONST bool perPhaseW = (flags & CONV52_FLAG_PER_PHASE_W) != 0U;
-    CT_CONST bool hasGroupTail = (flags & CONV52_FLAG_GROUP_TAIL) != 0U;
     CT_CONST bool isLargeStride = (sH > 4U || sW > 4U || (sH * sW > 16U));
     CT_CONST uint8_t preReluMode = enRelu ? 1U : 0U;
     CT_CONST uint8_t mmadShiftVal = (kIsA16W16 || kIsA16W8) ? static_cast<uint8_t>(fixedShiftVal) : 0U;
@@ -212,9 +172,11 @@ __aicore__ inline void CT_RUNNER_NAME(
         return;
     }
     CT_CONST uint32_t coutAlign = (coutG + kC0Eff - 1U) / kC0Eff * kC0Eff;
+    CT_CONST uint32_t c1B = coutAlign / kC0B;
     CT_CONST uint32_t cinTotal = oriCin;
     CT_CONST uint32_t coutTotal = oriCout;
     CT_CONST uint32_t hkWk = hk * wk;
+    CT_CONST uint32_t k1Tot = c1B * hkWk;
 
     // Direct GM & SRAM pointers (zero TPipe / zero stack bloat)
     __gm__ ActT* gX = reinterpret_cast<__gm__ ActT*>(x);
@@ -296,10 +258,9 @@ __aicore__ inline void CT_RUNNER_NAME(
         (hasEmptyPhase && !phasePackAllN) ||
         padCoutC1a ||
         ((cinG % nSplitGran) != 0U) ||
+        ((nBlkCfg % nSplitGran) != 0U) ||
         (phasePackAllN && (((sH * sW * cinG) % kUbFixAlign) != 0U)) ||
-        hasGroupTail ||
-        kNeedOffsetComp ||
-        (phasePackAllN && (engineId == CONV52_ENGINE_D_POLYPHASE) && !kFilterIsFz);
+        kNeedOffsetComp;
 
     CT_IF (kNeedZeroScratch) {
         callZero256B(kUbZeroOff, 16U);
@@ -315,32 +276,34 @@ __aicore__ inline void CT_RUNNER_NAME(
         }
     };
 
-    auto getGroupCinReal = [&](uint32_t gCur) __aicore__ -> uint32_t {
-        CT_IF (!hasGroupTail) {
-            return cinG;
-        } else {
-            const uint32_t off = gCur * cinG;
-            return (off >= oriCin) ? 0U : (((oriCin - off) < cinG) ? (oriCin - off) : cinG);
+    // Unified Polyphase-Native Fractal GM -> L1 loader (all 3 dtypes: A16W16 / A16W8 / A8W8).
+    // GM shape is [G * k1Tot, n1G, 16, kC0B] (512B/fractal, kWFracElems elements/fractal).
+    // Issues 1 single linear DMA when loading full n1G with zero trailing padding; otherwise
+    // zeroes L1 when validN1 < curN1 and reads strictly validN1 fractals per K1 row (0 GM OOB).
+    auto copyPolyWeightToL1 = [&](uint32_t dstL1Off, uint32_t gCur, uint32_t k1Start, uint32_t k1Cnt,
+                                  uint32_t absN1Start, uint32_t curNReal, uint32_t curNPad16) __aicore__ {
+        if (k1Cnt == 0U) {
+            return;
         }
-    };
-    auto getGroupCoutReal = [&](uint32_t gCur) __aicore__ -> uint32_t {
-        CT_IF (!hasGroupTail) {
-            return coutG;
+        const uint32_t curN1 = curNPad16 / 16U;
+        const uint32_t validN1 = (curNReal + 15U) / 16U;
+        const uint64_t gWFracOff =
+            (static_cast<uint64_t>(gCur) * k1Tot + k1Start) * n1G + absN1Start;
+        if (validN1 == curN1 && curN1 == n1G) {
+            const uint32_t totalBytes = k1Cnt * n1G * 512U;
+            CopyGmToL1Pad<WgtT>(dstL1Off, gW + gWFracOff * kWFracElems,
+                                1U, totalBytes, totalBytes, totalBytes);
         } else {
-            const uint32_t off = gCur * coutG;
-            return (off >= oriCout) ? 0U : (((oriCout - off) < coutG) ? (oriCout - off) : coutG);
-        }
-    };
-    auto getGroupCinCore = [&](uint32_t gCur) __aicore__ -> uint32_t {
-        CT_IF (!hasGroupTail) {
-            return cinCoreNom;
-        } else {
-            const uint32_t gCin = getGroupCinReal(gCur);
-            if (cStart >= gCin) {
-                return 0U;
+            if (validN1 < curN1) {
+                zeroL1Bytes(dstL1Off, k1Cnt * curN1 * 512U);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
-            const uint32_t rem = gCin - cStart;
-            return (rem < nUnitCore * nSplitGran) ? rem : (nUnitCore * nSplitGran);
+            CopyGmToL1Pad<WgtT>(dstL1Off, gW + gWFracOff * kWFracElems,
+                                static_cast<uint16_t>(k1Cnt),
+                                validN1 * 512U,
+                                static_cast<uint64_t>(n1G) * 512U,
+                                curN1 * 512U);
         }
     };
 
@@ -640,77 +603,6 @@ __aicore__ inline void CT_RUNNER_NAME(
         }
     };
 
-    // Helper: pre-zero partial/trailing c1_b strip in L1W when !kFilterIsFz and gCoutReal % kC0B != 0
-    auto preZeroTrailingC1b = [&](uint32_t l1WOff, uint32_t nTaps, uint32_t nPad16, uint32_t gCoutReal) __aicore__ {
-        if constexpr (!kFilterIsFz) {
-            CT_IF (padCoutC1a) {
-                const uint32_t fullC1B = gCoutReal / kC0B;
-                const uint32_t totC1B = coutAlign / kC0B;
-                if (fullC1B < totC1B) {
-                    const uint32_t stripBytes = nTaps * nPad16 * 32U;
-                    zeroL1Bytes(l1WOff + fullC1B * stripBytes, (totC1B - fullC1B) * stripBytes);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                }
-            }
-        }
-    };
-
-    // Helper: for A16W8 with NDHWC filter and nTaps > 1, repack L1W K-order from [c1_32, tap, c0_32]
-    // (produced by CopyDn2Nz<int8_t>) to [c1_16, tap, c0_16] paired into 32B K-fractals (expected by fp16 Load3Dv2).
-    // Caller must have already waited on MTE2_MTE1 for l1WOff.
-    auto repackL1W_A16W8_Ndhwc = [&](uint32_t l1WOff, uint32_t nTaps, uint32_t curN1) __aicore__ {
-        if constexpr (kIsA16W8 && !kFilterIsFz) {
-            if (nTaps <= 1U) {
-                return;
-            }
-            constexpr uint32_t kUbSrcOff = 256U;
-            constexpr uint32_t kUbDstOff = 116U * 1024U;
-            const uint32_t c1_32_tot = coutAlign / 32U;
-            const uint32_t bytesPerC1 = nTaps * curN1 * 512U;
-            uint32_t c1Chunk = (112U * 1024U) / bytesPerC1;
-            if (c1Chunk == 0U) {
-                c1Chunk = 1U;
-            }
-            if (c1Chunk > c1_32_tot) {
-                c1Chunk = c1_32_tot;
-            }
-            const uint32_t kStrideBytes = curN1 * 512U;
-            const uint32_t vecsPerK = curN1 * 2U;
-            for (uint32_t c1Start = 0U; c1Start < c1_32_tot; c1Start += c1Chunk) {
-                const uint32_t curC1 = ((c1_32_tot - c1Start) < c1Chunk) ? (c1_32_tot - c1Start) : c1Chunk;
-                const uint32_t chunkBytes = curC1 * bytesPerC1;
-                const uint32_t curL1Off = l1WOff + c1Start * bytesPerC1;
-                CopyL1ToUb(kUbSrcOff, curL1Off, chunkBytes);
-                SetFlag<HardEvent::MTE1_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE1_V>(EVENT_ID0);
-                for (uint32_t c = 0U; c < curC1; ++c) {
-                    const uint32_t cBaseK = c * nTaps;
-                    for (uint32_t p = 0U; p < nTaps; ++p) {
-                        const uint32_t i0 = p * 2U;
-                        const uint32_t i1 = i0 + 1U;
-                        const uint32_t k0 = cBaseK + ((i0 < nTaps) ? i0 : (i0 - nTaps));
-                        const uint32_t h0 = (i0 < nTaps) ? 0U : 1U;
-                        const uint32_t k1 = cBaseK + ((i1 < nTaps) ? i1 : (i1 - nTaps));
-                        const uint32_t h1 = (i1 < nTaps) ? 0U : 1U;
-                        CallRepackA16W8Pair(
-                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbDstOff + (cBaseK + p) * kStrideBytes),
-                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + k0 * kStrideBytes),
-                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + k1 * kStrideBytes),
-                            vecsPerK, (h0 << 1) | h1);
-                    }
-                }
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                CopyUbToL1(curL1Off, kUbDstOff, chunkBytes);
-                SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-            }
-        }
-    };
-
     // ========================================================================
     // ENGINE A (0): Direct 1x1 s=1 GEMM (0 Load3Dv2, 0 UB, direct FIX -> GM!)
     // ========================================================================
@@ -721,37 +613,23 @@ __aicore__ inline void CT_RUNNER_NAME(
         const bool dblL0C = (2U * nBlk * AlignUp16(rowsMT) * 4U <= 262144U);
         const uint32_t l0CStride32 = dblL0C ? 32768U : 0U;
 
-        auto loadWeightA = [&](uint32_t gi, uint32_t cLoc, uint32_t curNReal, uint32_t curNPad16, uint32_t gCoutReal) __aicore__ {
-            const uint32_t curN1 = curNPad16 / 16U;
+        auto loadWeightA = [&](uint32_t gi, uint32_t cLoc, uint32_t curNReal, uint32_t curNPad16) __aicore__ {
             const uint32_t absN1 = (cStart + cLoc) / 16U;
-            if constexpr (kFilterIsFz) {
-                CT_CONST uint32_t c1B = coutAlign / 32U;
-                const uint64_t gWOff = (static_cast<uint64_t>(gi) * c1B * n1G + absN1) * 512U;
-                CopyGmToL1Pad<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(c1B),
-                                    curN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
-            } else {
-                preZeroTrailingC1b(l1WBase, 1U, curNPad16, gCoutReal);
-                const uint64_t gWOff = static_cast<uint64_t>(gi) * coutG * cinG + (cStart + cLoc);
-                CopyDn2Nz<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(curNReal), gCoutReal,
-                                static_cast<uint64_t>(cinG), static_cast<uint16_t>(curNPad16));
-            }
+            copyPolyWeightToL1(l1WBase, gi, 0U, c1B, absN1, curNReal, curNPad16);
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
         };
 
         for (uint32_t gi = gStart; gi < gStart + gCnt; ++gi) {
-            const uint32_t curCinCore = getGroupCinCore(gi);
-            const uint32_t gCoutReal = getGroupCoutReal(gi);
-            if (curCinCore == 0U || gCoutReal == 0U) {
-                continue;
-            }
+            const uint32_t curCinCore = cinCoreNom;
+            const uint32_t gCoutReal = coutG;
             const uint32_t curCinAlign16 = AlignUp16(curCinCore);
             const uint32_t nTiles = (curCinAlign16 + nBlk - 1U) / nBlk;
             loadGroupBiasScale(gi, curCinCore);
             uint32_t curFpcOff = 0U;
 
             CT_IF (weightInL1) {
-                loadWeightA(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                loadWeightA(gi, 0U, curCinCore, curCinAlign16);
             }
 
             const uint32_t mGranA = (mSplitGranCfg > 0U) ? mSplitGranCfg : 1U;
@@ -771,7 +649,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                 CT_IF (!weightInL1) {
                     const uint32_t cLocOut = ntOuter * nBlk;
                     const uint32_t curNOut = ((curCinCore - cLocOut) < nBlk) ? (curCinCore - cLocOut) : nBlk;
-                    loadWeightA(gi, cLocOut, curNOut, AlignUp16(curNOut), gCoutReal);
+                    loadWeightA(gi, cLocOut, curNOut, AlignUp16(curNOut));
                 }
                 for (uint32_t bdLocal = 0U; bdLocal < bCnt; ++bdLocal) {
                     const uint32_t bd = bStart + ((bdLocal + blk) % bCnt);
@@ -928,44 +806,23 @@ __aicore__ inline void CT_RUNNER_NAME(
         const bool dblL0C = (2U * nBlk * maxMPad * 4U <= 262144U);
         const uint32_t l0CStride32 = dblL0C ? 32768U : 0U;
 
-        auto loadWeightB = [&](uint32_t gi, uint32_t cLoc, uint32_t curNReal, uint32_t curNPad16, uint32_t gCoutReal) __aicore__ {
-            const uint32_t curN1 = curNPad16 / 16U;
+        auto loadWeightB = [&](uint32_t gi, uint32_t cLoc, uint32_t curNReal, uint32_t curNPad16) __aicore__ {
             const uint32_t absN1 = (cStart + cLoc) / 16U;
-            if constexpr (kFilterIsFz) {
-                CT_CONST uint32_t k1B = (coutAlign / 32U) * hkWk;
-                const uint64_t gWOff = (static_cast<uint64_t>(gi) * k1B * n1G + absN1) * 512U;
-                CopyGmToL1Pad<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(k1B),
-                                    curN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
-            } else {
-                preZeroTrailingC1b(l1WBase, hkWk, curNPad16, gCoutReal);
-                const uint64_t gWBase = static_cast<uint64_t>(gi) * coutG * hkWk * cinG + (cStart + cLoc);
-                for (uint32_t t = 0U; t < hkWk; ++t) {
-                    const uint32_t kh = hk - 1U - (t / wk);
-                    const uint32_t kw = wk - 1U - (t % wk);
-                    const uint64_t tapOff = static_cast<uint64_t>(kh * wk + kw) * cinG;
-                    CopyDn2Nz<WgtT>(l1WBase + t * curNPad16 * 32U, gW + gWBase + tapOff,
-                                    static_cast<uint16_t>(curNReal), gCoutReal,
-                                    static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(hkWk * curNPad16));
-                }
-            }
+            copyPolyWeightToL1(l1WBase, gi, 0U, k1Tot, absN1, curNReal, curNPad16);
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            repackL1W_A16W8_Ndhwc(l1WBase, hkWk, curN1);
         };
 
         for (uint32_t gi = gStart; gi < gStart + gCnt; ++gi) {
-            const uint32_t curCinCore = getGroupCinCore(gi);
-            const uint32_t gCoutReal = getGroupCoutReal(gi);
-            if (curCinCore == 0U || gCoutReal == 0U) {
-                continue;
-            }
+            const uint32_t curCinCore = cinCoreNom;
+            const uint32_t gCoutReal = coutG;
             const uint32_t curCinAlign16 = AlignUp16(curCinCore);
             const uint32_t nTiles = (curCinAlign16 + nBlk - 1U) / nBlk;
             loadGroupBiasScale(gi, curCinCore);
             uint32_t curFpcOff = 0U;
 
             CT_IF (weightInL1) {
-                loadWeightB(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                loadWeightB(gi, 0U, curCinCore, curCinAlign16);
             }
 
             const uint32_t outerNTiles = weightInL1 ? 1U : nTiles;
@@ -973,7 +830,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                 CT_IF (!weightInL1) {
                     const uint32_t cLocOut = ntOuter * nBlk;
                     const uint32_t curNOut = ((curCinCore - cLocOut) < nBlk) ? (curCinCore - cLocOut) : nBlk;
-                    loadWeightB(gi, cLocOut, curNOut, AlignUp16(curNOut), gCoutReal);
+                    loadWeightB(gi, cLocOut, curNOut, AlignUp16(curNOut));
                 }
 
                 CT_IF (engineBFlatM) {
@@ -1324,505 +1181,193 @@ __aicore__ inline void CT_RUNNER_NAME(
 
     // Single-phase weight loader (used when perPhaseW == true, e.g. large stride or huge L1W)
     auto loadSinglePhaseWeight = [&](uint32_t gCur, uint32_t cLocOff, uint32_t curNReal,
-                                     uint32_t curNPad16, uint32_t gCoutReal, const ConvT52PhaseDesc& pd) __aicore__ {
-        const uint32_t curN1 = curNPad16 / 16U;
+                                     uint32_t curNPad16, uint32_t phK1Start,
+                                     const ConvT52PhaseDesc& pd) __aicore__ {
         const uint32_t absN1Start = (cStart + cLocOff) / 16U;
         const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
-        if constexpr (!kFilterIsFz) {
-            if (curNReal < curNPad16) {
-                zeroL1Bytes(l1WBase, (coutAlign / kC0B) * nTaps * curN1 * 512U);
-                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-            } else {
-                preZeroTrailingC1b(l1WBase, nTaps, curNPad16, gCoutReal);
-            }
-            const uint64_t gWBase = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG + (cStart + cLocOff);
-            uint32_t tapIdx = 0U;
-            for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                    const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                    CopyDn2Nz<WgtT>(l1WBase + tapIdx * curNPad16 * 32U,
-                                    gW + gWBase + static_cast<uint64_t>(kh * wk + kw) * cinG,
-                                    static_cast<uint16_t>(curNReal), gCoutReal,
-                                    static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(nTaps * curNPad16));
-                    ++tapIdx;
-                }
-            }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            repackL1W_A16W8_Ndhwc(l1WBase, nTaps, curN1);
-        } else {
-            constexpr uint32_t kUbSrcOff = 256U;
-            constexpr uint32_t kUbDstOff = 116U * 1024U;
-            const uint32_t c1_32_tot = coutAlign / 32U;
-            const uint32_t validN1 = (curNReal + 15U) / 16U;
-            const uint32_t bytesPerC1 = hkWk * curN1 * 512U;
-            uint32_t c1Chunk = (112U * 1024U) / bytesPerC1;
-            if (c1Chunk == 0U) {
-                c1Chunk = 1U;
-            }
-            if (c1Chunk > c1_32_tot) {
-                c1Chunk = c1_32_tot;
-            }
-            const uint64_t gWGrpOff = static_cast<uint64_t>(gCur) * c1_32_tot * hkWk * n1G * 512U;
-            const uint32_t kStrideBytes = curN1 * 512U;
-            const uint32_t vecsPerK = curN1 * 2U;
-
-            for (uint32_t c1Start = 0U; c1Start < c1_32_tot; c1Start += c1Chunk) {
-                const uint32_t curC1 = ((c1_32_tot - c1Start) < c1Chunk) ? (c1_32_tot - c1Start) : c1Chunk;
-                const uint32_t srcK1Cnt = curC1 * hkWk;
-                const uint64_t srcOff = gWGrpOff + (static_cast<uint64_t>(c1Start) * hkWk * n1G + absN1Start) * 512U;
-                if (validN1 < curN1) {
-                    callZero256B(kUbSrcOff, (srcK1Cnt * curN1 * 512U) / 256U);
-                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                }
-                CopyGmToUbPad<WgtT>(kUbSrcOff, gW + srcOff, static_cast<uint16_t>(srcK1Cnt),
-                                    validN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-
-                const uint32_t nC1a = curC1 * 2U;
-                uint32_t hasPending = 0U;
-                uint32_t pendSrcK = 0U;
-                uint32_t pendHalf = 0U;
-                uint32_t dstPair = 0U;
-                for (uint32_t c1a = 0U; c1a < nC1a; ++c1a) {
-                    const uint32_t c1aBase = c1a * hkWk;
-                    for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                        const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                        const uint32_t revRow = (hk - 1U - kh) * wk;
-                        for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                            const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                            const uint32_t srcIdx = c1aBase + revRow + (wk - 1U - kw);
-                            const uint32_t curSrcK = srcIdx >> 1;
-                            const uint32_t curHalf = srcIdx & 1U;
-                            if (!hasPending) {
-                                pendSrcK = curSrcK;
-                                pendHalf = curHalf;
-                                hasPending = 1U;
-                            } else {
-                                CallRepackA16W8Pair(
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbDstOff + dstPair * kStrideBytes),
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + pendSrcK * kStrideBytes),
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + curSrcK * kStrideBytes),
-                                    vecsPerK, (pendHalf << 1) | curHalf);
-                                ++dstPair;
-                                hasPending = 0U;
-                            }
-                        }
-                    }
-                }
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                const uint32_t chunkOutBytes = curC1 * nTaps * curN1 * 512U;
-                const uint32_t dstL1Off = l1WBase + c1Start * nTaps * curN1 * 512U;
-                CopyUbToL1(dstL1Off, kUbDstOff, chunkOutBytes);
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                if (c1Start + curC1 < c1_32_tot) {
-                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                }
-            }
-            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
-        }
+        const uint32_t k1Ph = c1B * nTaps;
+        copyPolyWeightToL1(l1WBase, gCur, phK1Start, k1Ph, absN1Start, curNReal, curNPad16);
+        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
     };
 
-    // Multi-phase resident/streamed weight loader (fastpath for all sH*sW <= 16!)
+    // Multi-phase resident/streamed weight loader (Polyphase-Native Fractal, unified for all 3 dtypes!)
     auto loadMultiPhaseWeights = [&](uint32_t gCur, uint32_t cLocOff, uint32_t curNReal,
-                                     uint32_t curNPad16, uint32_t gCoutReal) __aicore__ {
-        const uint32_t curN1 = curNPad16 / 16U;
+                                     uint32_t curNPad16) __aicore__ {
         const uint32_t absN1Start = (cStart + cLocOff) / 16U;
 
         CT_IF (phasePackAllN) {
+            // 512B guard band after 112 KiB src region keeps 256B VLD tail reads 100% disjoint from dst writes.
+            constexpr uint32_t kUbDstOff = 112U * 1024U + 512U;
+            auto copyFractalRows32B = [&](__ubuf__ uint32_t* pDst, __ubuf__ uint32_t* pSrc,
+                                          uint32_t curC1, uint32_t nRows,
+                                          uint32_t dstStepU32, uint32_t srcStepU32) __aicore__ {
+                uint32_t u32Off = 0U;
+                if ((nRows & 8U) != 0U) {
+                    VF_CALL<VfCopyRowsMask32B<Reg::MaskPattern::ALL>>(pDst + u32Off, pSrc + u32Off, curC1, dstStepU32, srcStepU32);
+                    u32Off += 64U;
+                }
+                if ((nRows & 4U) != 0U) {
+                    VF_CALL<VfCopyRowsMask32B<Reg::MaskPattern::VL32>>(pDst + u32Off, pSrc + u32Off, curC1, dstStepU32, srcStepU32);
+                    u32Off += 32U;
+                }
+                if ((nRows & 2U) != 0U) {
+                    VF_CALL<VfCopyRowsMask32B<Reg::MaskPattern::VL16>>(pDst + u32Off, pSrc + u32Off, curC1, dstStepU32, srcStepU32);
+                    u32Off += 16U;
+                }
+                if ((nRows & 1U) != 0U) {
+                    VF_CALL<VfCopyRowsMask32B<Reg::MaskPattern::VL8>>(pDst + u32Off, pSrc + u32Off, curC1, dstStepU32, srcStepU32);
+                }
+            };
             const uint32_t packedN = nPhases * curNReal;
             const uint32_t packedN16 = AlignUpUbFix(packedN);
+            const uint32_t pkN1 = packedN16 / 16U;
+            const uint32_t srcBytes = k1Tot * n1G * 512U;
+            const uint64_t gWFracOff = static_cast<uint64_t>(gCur) * k1Tot * n1G;
+            CopyGmToUbPad<WgtT>(0U, gW + gWFracOff * kWFracElems, 1U, srcBytes, srcBytes, srcBytes);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+            const uint32_t bboxHw = (engineId == CONV52_ENGINE_D_POLYPHASE) ? (bboxKh * bboxKw) : 1U;
+            const uint32_t outBytes = c1B * bboxHw * pkN1 * 512U;
+            if (engineId == CONV52_ENGINE_D_POLYPHASE || curNReal < 16U || packedN < packedN16) {
+                callZero256B(kUbDstOff, (outBytes + 255U) / 256U);
+            }
+
             CT_IF (engineId == CONV52_ENGINE_C_SUBPIXEL) {
-                if constexpr (!kFilterIsFz) {
-                    if (packedN < packedN16) {
-                        zeroL1Bytes(l1WBase, (coutAlign / kC0B) * (packedN16 / 16U) * 512U);
-                        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    } else {
-                        preZeroTrailingC1b(l1WBase, 1U, packedN16, gCoutReal);
-                    }
-                    const uint64_t gWOff = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG;
-                    CopyDn2Nz<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(packedN), gCoutReal,
-                                    static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(packedN16));
-                } else {
-                    constexpr uint32_t kUbSrcOff = 256U;
-                    const uint32_t c1_32_tot = coutAlign / 32U;
-                    const uint32_t pkN1 = packedN16 / 16U;
-                    const uint32_t fzK1B = c1_32_tot * hkWk;
-                    const uint64_t gWBase = static_cast<uint64_t>(gCur) * fzK1B * n1G * 512U;
-                    const uint32_t ubDstOff = 112U * 1024U;
-                    CopyGmToUbPad<WgtT>(kUbSrcOff, gW + gWBase, static_cast<uint16_t>(fzK1B),
-                                        n1G * 512U, static_cast<uint64_t>(n1G) * 512U, n1G * 512U);
-                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                    const uint32_t outBytes = c1_32_tot * pkN1 * 512U;
-                    CT_IF (cinG == 16U && nDim == 1U && packedN == packedN16) {
-                        for (uint32_t c1_32 = 0U; c1_32 < c1_32_tot; ++c1_32) {
-                            for (uint32_t p = 0U; p < nPhases; ++p) {
-                                const uint32_t kh = phArr[p].kh_max;
-                                const uint32_t kw = phArr[p].kw_max;
-                                const uint32_t revHw = (hk - 1U - kh) * wk + (wk - 1U - kw);
-                                const uint32_t sIdx0 = (c1_32 * 2U) * hkWk + revHw;
-                                const uint32_t sIdx1 = (c1_32 * 2U + 1U) * hkWk + revHw;
-                                CallRepackA16W8Pair(
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + ubDstOff + (c1_32 * pkN1 + p) * 512U),
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + (sIdx0 >> 1) * n1G * 512U),
-                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + (sIdx1 >> 1) * n1G * 512U),
-                                    2U, ((sIdx0 & 1U) << 1) | (sIdx1 & 1U));
-                            }
-                        }
-                    } else {
-                        callZero256B(ubDstOff, (outBytes + 255U) / 256U);
-#if CONVT52_STATIC_MODE
-                        constexpr uint32_t kDstC1StepC = (AlignUpUbFix(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
-                        constexpr uint32_t kSrcC1StepC = TilingT::hk * TilingT::wk * ((TilingT::cin_g + 15U) / 16U) * 128U;
-                        for (uint32_t p = 0U; p < nPhases; ++p) {
-                            const uint32_t kh = phArr[p].kh_max;
-                            const uint32_t kw = phArr[p].kw_max;
-                            const uint32_t revHw = (hk - 1U - kh) * wk + (wk - 1U - kw);
-                            const uint32_t srcK0 = revHw >> 1;
-                            const uint32_t srcHalf0 = revHw & 1U;
-                            const uint32_t srcIdx1 = hkWk + revHw;
-                            const uint32_t srcK1 = srcIdx1 >> 1;
-                            const uint32_t srcHalf1 = srcIdx1 & 1U;
-                            const uint32_t dstRowAbs = p * curNReal;
-                            const uint32_t dstN1 = dstRowAbs / 16U;
-                            const uint32_t dstRowIn = dstRowAbs % 16U;
-                            const uint32_t firstPart = ((16U - dstRowIn) < curNReal) ? (16U - dstRowIn) : curNReal;
-                            const uint32_t secondPart = curNReal - firstPart;
-                            auto* pSrc0 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbSrcOff + srcK0 * n1G * 512U + srcHalf0 * 16U);
-                            auto* pSrc1 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbSrcOff + srcK1 * n1G * 512U + srcHalf1 * 16U);
-                            auto* pDst0 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + dstN1 * 512U + dstRowIn * 32U);
-                            auto* pDst1 = pDst0 + 4U;
-                            VF_CALL<VfScatterA16W8PairC1<kDstC1StepC, kSrcC1StepC>>(
-                                pDst0, pSrc0, pDst1, pSrc1, c1_32_tot, firstPart);
-                            if (secondPart > 0U) {
-                                auto* pDst0b = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstN1 + 1U) * 512U);
-                                VF_CALL<VfScatterA16W8PairC1<kDstC1StepC, kSrcC1StepC>>(
-                                    pDst0b, pSrc0 + firstPart * 8U, pDst0b + 4U, pSrc1 + firstPart * 8U, c1_32_tot, secondPart);
-                            }
-                        }
-#else
-                        for (uint32_t c1_32 = 0U; c1_32 < c1_32_tot; ++c1_32) {
-                            for (uint32_t halfDst = 0U; halfDst < 2U; ++halfDst) {
-                                const uint32_t c1a = c1_32 * 2U + halfDst;
-                                for (uint32_t p = 0U; p < nPhases; ++p) {
-                                    const uint32_t kh = phArr[p].kh_max;
-                                    const uint32_t kw = phArr[p].kw_max;
-                                    const uint32_t revHw = (hk - 1U - kh) * wk + (wk - 1U - kw);
-                                    const uint32_t srcIdx = c1a * hkWk + revHw;
-                                    const uint32_t srcK = srcIdx >> 1;
-                                    const uint32_t srcHalf = srcIdx & 1U;
-                                    const uint32_t dstRowAbs = p * curNReal;
-                                    const uint32_t dstN1 = dstRowAbs / 16U;
-                                    const uint32_t dstRowIn = dstRowAbs % 16U;
-                                    VF_CALL<VfScatterA16W8Rows>(
-                                        reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (c1_32 * pkN1 + dstN1) * 512U),
-                                        halfDst, dstRowIn,
-                                        reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbSrcOff + srcK * n1G * 512U),
-                                        srcHalf, curNReal);
-                                }
-                            }
-                        }
-#endif
-                    }
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    CopyUbToL1(l1WBase, ubDstOff, outBytes);
-                    SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                    return;
-                }
-            } else {
-                const uint32_t bboxHw = bboxKh * bboxKw;
-                const uint32_t pkN1 = packedN16 / 16U;
-                const uint32_t outBytes = (coutAlign / kC0B) * bboxHw * pkN1 * 512U;
-                if constexpr (!kFilterIsFz) {
-                    zeroL1Bytes(l1WBase, outBytes);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    const uint64_t gWBase = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG;
-                    for (uint32_t p = 0U; p < nPhases; ++p) {
-                        const ConvT52PhaseDesc& pd = phArr[p];
-                        if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
-                            continue;
-                        }
-                        const uint32_t dr0 = static_cast<uint32_t>(bboxQh - static_cast<int32_t>(pd.qh_max));
-                        const uint32_t dc0 = static_cast<uint32_t>(bboxQw - static_cast<int32_t>(pd.qw_max));
-                        for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                            const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                            const uint32_t br = dr0 + th * pd.sub_dilh;
-                            for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                                const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                                const uint32_t bc = dc0 + tw * pd.sub_dilw;
-                                const uint32_t bSlot = br * bboxKw + bc;
-                                const uint32_t dstOff = l1WBase + (bSlot * packedN16 + p * curNReal) * 32U;
-                                CopyDn2Nz<WgtT>(dstOff, gW + gWBase + static_cast<uint64_t>(kh * wk + kw) * cinG,
-                                                static_cast<uint16_t>(curNReal), gCoutReal,
-                                                static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(bboxHw * packedN16));
-                            }
-                        }
-                    }
-                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-                    WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-                    repackL1W_A16W8_Ndhwc(l1WBase, bboxHw, pkN1);
-                    return;
-                } else {
-                    const uint32_t c1_32_tot = coutAlign / 32U;
-                    const uint32_t fzK1B = c1_32_tot * hkWk;
-                    const uint64_t gWBase = static_cast<uint64_t>(gCur) * fzK1B * n1G * 512U;
-                    const uint32_t ubDstOff = 112U * 1024U + 256U;
-                    CopyGmToUbPad<WgtT>(0U, gW + gWBase, static_cast<uint16_t>(fzK1B),
-                                        n1G * 512U, static_cast<uint64_t>(n1G) * 512U, n1G * 512U);
-                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                    callZero256B(ubDstOff, (outBytes + 255U) / 256U);
-#if CONVT52_STATIC_MODE
-                    constexpr uint32_t kDstC1StepD =
-                        (TilingT::bbox_kh * TilingT::bbox_kw) *
-                        (AlignUpUbFix(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
-                    constexpr uint32_t kSrcC1StepD =
-                        TilingT::hk * TilingT::wk * ((TilingT::cin_g + 15U) / 16U) * 128U;
-                    for (uint32_t p = 0U; p < nPhases; ++p) {
-                        const ConvT52PhaseDesc& pd = phArr[p];
-                        if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
-                            continue;
-                        }
-                        const uint32_t dr0 = static_cast<uint32_t>(bboxQh - static_cast<int32_t>(pd.qh_max));
-                        const uint32_t dc0 = static_cast<uint32_t>(bboxQw - static_cast<int32_t>(pd.qw_max));
-                        const uint32_t dstRowAbs = p * curNReal;
-                        const uint32_t dstN1 = dstRowAbs / 16U;
-                        const uint32_t dstRowIn = dstRowAbs % 16U;
-                        const uint32_t firstPart = ((16U - dstRowIn) < curNReal) ? (16U - dstRowIn) : curNReal;
-                        const uint32_t secondPart = curNReal - firstPart;
-                        for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                            const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                            const uint32_t br = dr0 + th * pd.sub_dilh;
-                            for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                                const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                                const uint32_t bc = dc0 + tw * pd.sub_dilw;
-                                const uint32_t bSlot = br * bboxKw + bc;
-                                const uint32_t dstK0 = bSlot >> 1;
-                                const uint32_t dstHalf0 = bSlot & 1U;
-                                const uint32_t dstIdx1 = bboxHw + bSlot;
-                                const uint32_t dstK1 = dstIdx1 >> 1;
-                                const uint32_t dstHalf1 = dstIdx1 & 1U;
-                                const uint32_t revHw = (hk - 1U - kh) * wk + (wk - 1U - kw);
-                                const uint32_t srcK0 = revHw >> 1;
-                                const uint32_t srcHalf0 = revHw & 1U;
-                                const uint32_t srcIdx1 = hkWk + revHw;
-                                const uint32_t srcK1 = srcIdx1 >> 1;
-                                const uint32_t srcHalf1 = srcIdx1 & 1U;
-                                auto* pSrc0 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + srcK0 * n1G * 512U + srcHalf0 * 16U);
-                                auto* pSrc1 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + srcK1 * n1G * 512U + srcHalf1 * 16U);
-                                auto* pDst0 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK0 * pkN1 + dstN1) * 512U + dstRowIn * 32U + dstHalf0 * 16U);
-                                auto* pDst1 = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK1 * pkN1 + dstN1) * 512U + dstRowIn * 32U + dstHalf1 * 16U);
-                                VF_CALL<VfScatterA16W8PairC1<kDstC1StepD, kSrcC1StepD>>(
-                                    pDst0, pSrc0, pDst1, pSrc1, c1_32_tot, firstPart);
-                                if (secondPart > 0U) {
-                                    auto* pDst0b = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK0 * pkN1 + dstN1 + 1U) * 512U + dstHalf0 * 16U);
-                                    auto* pDst1b = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK1 * pkN1 + dstN1 + 1U) * 512U + dstHalf1 * 16U);
-                                    VF_CALL<VfScatterA16W8PairC1<kDstC1StepD, kSrcC1StepD>>(
-                                        pDst0b, pSrc0 + firstPart * 8U, pDst1b, pSrc1 + firstPart * 8U, c1_32_tot, secondPart);
-                                }
-                            }
-                        }
-                    }
-#else
-                    const uint32_t nC1a = c1_32_tot * 2U;
-                    for (uint32_t c1a = 0U; c1a < nC1a; ++c1a) {
-                        for (uint32_t p = 0U; p < nPhases; ++p) {
-                            const ConvT52PhaseDesc& pd = phArr[p];
-                            if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
-                                continue;
-                            }
-                            const uint32_t dr0 = static_cast<uint32_t>(bboxQh - static_cast<int32_t>(pd.qh_max));
-                            const uint32_t dc0 = static_cast<uint32_t>(bboxQw - static_cast<int32_t>(pd.qw_max));
-                            const uint32_t dstRowAbs = p * curNReal;
-                            const uint32_t dstN1 = dstRowAbs / 16U;
-                            const uint32_t dstRowIn = dstRowAbs % 16U;
-                            const uint32_t firstPart = ((16U - dstRowIn) < curNReal) ? (16U - dstRowIn) : curNReal;
-                            const uint32_t secondPart = curNReal - firstPart;
-                            for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                                const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                                const uint32_t br = dr0 + th * pd.sub_dilh;
-                                for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                                    const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                                    const uint32_t bc = dc0 + tw * pd.sub_dilw;
-                                    const uint32_t bSlot = br * bboxKw + bc;
-                                    const uint32_t dstIdx = c1a * bboxHw + bSlot;
-                                    const uint32_t dstK = dstIdx >> 1;
-                                    const uint32_t dstHalf = dstIdx & 1U;
-                                    const uint32_t revHw = (hk - 1U - kh) * wk + (wk - 1U - kw);
-                                    const uint32_t srcIdx = c1a * hkWk + revHw;
-                                    const uint32_t srcK = srcIdx >> 1;
-                                    const uint32_t srcHalf = srcIdx & 1U;
-                                    __ubuf__ uint32_t* pSrcFrac = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + srcK * n1G * 512U);
-                                    VF_CALL<VfScatterA16W8Rows>(
-                                        reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK * pkN1 + dstN1) * 512U),
-                                        dstHalf, dstRowIn, pSrcFrac, srcHalf, firstPart);
-                                    if (secondPart > 0U) {
-                                        VF_CALL<VfScatterA16W8Rows>(
-                                            reinterpret_cast<__ubuf__ uint32_t*>(ub0 + ubDstOff + (dstK * pkN1 + dstN1 + 1U) * 512U),
-                                            dstHalf, 0U, pSrcFrac + firstPart * 8U, srcHalf, secondPart);
-                                    }
-                                }
-                            }
-                        }
-                    }
-#endif
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    CopyUbToL1(l1WBase, ubDstOff, outBytes);
-                    SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
-                    return;
-                }
-            }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            return;
-        }
-
-        // Standard multi-phase weight loading into L1 (NHWC or VSEL A16W8 FZ!)
-        if constexpr (!kFilterIsFz) {
-            const uint64_t gWBase = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG + (cStart + cLocOff);
-            for (uint32_t p = 0U; p < nPhases; ++p) {
-                const ConvT52PhaseDesc& pd = phArr[p];
-                if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
-                    continue;
-                }
-                const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
-                const uint32_t pL1Off = l1WBase + pd.w_off_bytes;
-                if (curNReal < curNPad16) {
-                    zeroL1Bytes(pL1Off, (coutAlign / kC0B) * nTaps * curN1 * 512U);
-                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                } else {
-                    preZeroTrailingC1b(pL1Off, nTaps, curNPad16, gCoutReal);
-                }
-                uint32_t tapIdx = 0U;
-                for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                    const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                    for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                        const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                        CopyDn2Nz<WgtT>(pL1Off + tapIdx * curNPad16 * 32U,
-                                        gW + gWBase + static_cast<uint64_t>(kh * wk + kw) * cinG,
-                                        static_cast<uint16_t>(curNReal), gCoutReal,
-                                        static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(nTaps * curNPad16));
-                        ++tapIdx;
-                    }
-                }
-            }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-            if constexpr (kIsA16W8) {
-                for (uint32_t p = 0U; p < nPhases; ++p) {
-                    const ConvT52PhaseDesc& pd = phArr[p];
-                    if (pd.sub_kh > 0U && pd.sub_kw > 0U) {
-                        repackL1W_A16W8_Ndhwc(l1WBase + pd.w_off_bytes,
-                                              static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw, curN1);
-                    }
-                }
-            }
-        } else {
-            constexpr uint32_t kUbSrcOff = 256U;
-            constexpr uint32_t kUbDstOff = 116U * 1024U;
-            const uint32_t c1_32_tot = coutAlign / 32U;
-            const uint32_t validN1 = (curNReal + 15U) / 16U;
-            const uint32_t bytesPerC1 = hkWk * curN1 * 512U;
-            uint32_t c1Chunk = (112U * 1024U) / bytesPerC1;
-            if (c1Chunk == 0U) {
-                c1Chunk = 1U;
-            }
-            if (c1Chunk > c1_32_tot) {
-                c1Chunk = c1_32_tot;
-            }
-            const uint64_t gWGrpOff = static_cast<uint64_t>(gCur) * c1_32_tot * hkWk * n1G * 512U;
-            const uint32_t kStrideBytes = curN1 * 512U;
-            const uint32_t vecsPerK = curN1 * 2U;
-
-            for (uint32_t c1Start = 0U; c1Start < c1_32_tot; c1Start += c1Chunk) {
-                const uint32_t curC1 = ((c1_32_tot - c1Start) < c1Chunk) ? (c1_32_tot - c1Start) : c1Chunk;
-                const uint32_t srcK1Cnt = curC1 * hkWk;
-                const uint64_t srcOff = gWGrpOff + (static_cast<uint64_t>(c1Start) * hkWk * n1G + absN1Start) * 512U;
-                if (validN1 < curN1) {
-                    callZero256B(kUbSrcOff, (srcK1Cnt * curN1 * 512U) / 256U);
-                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                }
-                CopyGmToUbPad<WgtT>(kUbSrcOff, gW + srcOff, static_cast<uint16_t>(srcK1Cnt),
-                                    validN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-
-#if CONVT52_STATIC_MODE
-                constexpr uint32_t kStaticPhCount = isLargeStride ? 0U : (TilingT::sh * TilingT::sw);
-                RepackA16W8AllPhasesStatic<TilingT, 0U, kStaticPhCount>(
-                    ub0, kUbSrcOff, kUbDstOff, l1WBase, c1Start, curC1, curN1);
-#else
                 for (uint32_t p = 0U; p < nPhases; ++p) {
                     const ConvT52PhaseDesc& pd = phArr[p];
                     if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
                         continue;
                     }
-                    const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
-                    const uint32_t nC1a = curC1 * 2U;
-                    uint32_t hasPending = 0U;
-                    uint32_t pendSrcK = 0U;
-                    uint32_t pendHalf = 0U;
-                    uint32_t dstPair = 0U;
-                    for (uint32_t c1a = 0U; c1a < nC1a; ++c1a) {
-                        const uint32_t c1aBase = c1a * hkWk;
+                    auto* pSrc = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + pd.w_off_bytes * 512U);
+                    const uint32_t dstRowAbs = p * curNReal;
+                    const uint32_t dstN1 = dstRowAbs / 16U;
+                    const uint32_t dstRowIn = dstRowAbs % 16U;
+                    if (curNReal == 16U) {
+                        VF_CALL<VfCopyFractals512B>(
+                            reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + dstN1 * 512U),
+                            pSrc, c1B, pkN1 * 128U, 128U);
+                    } else {
+                        const uint32_t firstPart = ((16U - dstRowIn) < curNReal) ? (16U - dstRowIn) : curNReal;
+                        const uint32_t secondPart = curNReal - firstPart;
+                        copyFractalRows32B(
+                            reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + dstN1 * 512U + dstRowIn * 32U),
+                            pSrc, c1B, firstPart, pkN1 * 128U, 128U);
+                        if (secondPart > 0U) {
+                            copyFractalRows32B(
+                                reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + (dstN1 + 1U) * 512U),
+                                pSrc + firstPart * 8U, c1B, secondPart, pkN1 * 128U, 128U);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t dstC1StepU32 = bboxHw * pkN1 * 128U;
+                for (uint32_t p = 0U; p < nPhases; ++p) {
+                    const ConvT52PhaseDesc& pd = phArr[p];
+                    if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
+                        continue;
+                    }
+                    const uint32_t dstRowAbs = p * curNReal;
+                    const uint32_t dstN1 = dstRowAbs / 16U;
+                    const uint32_t dstRowIn = dstRowAbs % 16U;
+                    const uint32_t firstPart = ((16U - dstRowIn) < curNReal) ? (16U - dstRowIn) : curNReal;
+                    const uint32_t secondPart = curNReal - firstPart;
+                    if (pd.sub_kh == bboxKh && pd.sub_kw == bboxKw) {
+                        const uint32_t k1Ph = c1B * bboxHw;
+                        auto* pSrc = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + pd.w_off_bytes * 512U);
+                        if (curNReal == 16U) {
+                            VF_CALL<VfCopyFractals512B>(
+                                reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + dstN1 * 512U),
+                                pSrc, k1Ph, pkN1 * 128U, 128U);
+                        } else {
+                            copyFractalRows32B(
+                                reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + dstN1 * 512U + dstRowIn * 32U),
+                                pSrc, k1Ph, firstPart, pkN1 * 128U, 128U);
+                            if (secondPart > 0U) {
+                                copyFractalRows32B(
+                                    reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + (dstN1 + 1U) * 512U),
+                                    pSrc + firstPart * 8U, k1Ph, secondPart, pkN1 * 128U, 128U);
+                            }
+                        }
+                    } else if constexpr (kIsA16W8) {
+                        const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                        const uint32_t dr0 = static_cast<uint32_t>(bboxQh - static_cast<int32_t>(pd.qh_max));
+                        const uint32_t dc0 = static_cast<uint32_t>(bboxQw - static_cast<int32_t>(pd.qw_max));
+                        const uint32_t srcC1StepU32 = nTaps * 128U;
+                        uint32_t tapIdx = 0U;
                         for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
-                            const uint32_t kh = pd.kh_max - th * pd.step_kh;
-                            const uint32_t revRow = (hk - 1U - kh) * wk;
+                            const uint32_t br = dr0 + th * pd.sub_dilh;
                             for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
-                                const uint32_t kw = pd.kw_max - tw * pd.step_kw;
-                                const uint32_t srcIdx = c1aBase + revRow + (wk - 1U - kw);
-                                const uint32_t curSrcK = srcIdx >> 1;
-                                const uint32_t curHalf = srcIdx & 1U;
-                                if (!hasPending) {
-                                    pendSrcK = curSrcK;
-                                    pendHalf = curHalf;
-                                    hasPending = 1U;
-                                } else {
-                                    CallRepackA16W8Pair(
-                                        reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbDstOff + dstPair * kStrideBytes),
-                                        reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + pendSrcK * kStrideBytes),
-                                        reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + curSrcK * kStrideBytes),
-                                        vecsPerK, (pendHalf << 1) | curHalf);
-                                    ++dstPair;
-                                    hasPending = 0U;
+                                const uint32_t bc = dc0 + tw * pd.sub_dilw;
+                                const uint32_t bSlot = br * bboxKw + bc;
+                                // Process even c1_16 = 2*b and odd c1_16 = 2*b + 1 (constant half parity across b=0..c1B-1)
+                                for (uint32_t par = 0U; par < 2U; ++par) {
+                                    const uint32_t sHalfIdx = par * nTaps + tapIdx;
+                                    const uint32_t dHalfIdx = par * bboxHw + bSlot;
+                                    const uint32_t sK1Base = pd.w_off_bytes + (sHalfIdx >> 1);
+                                    const uint32_t dK1Base = (dHalfIdx >> 1);
+                                    const uint32_t sHalfU32 = (sHalfIdx & 1U) * 4U;
+                                    const uint32_t dHalfU32 = (dHalfIdx & 1U) * 4U;
+                                    auto* pSrc = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + sK1Base * 512U) + sHalfU32;
+                                    auto* pDst0 = reinterpret_cast<__ubuf__ uint32_t*>(
+                                        ub0 + kUbDstOff + (dK1Base * pkN1 + dstN1) * 512U + dstRowIn * 32U) + dHalfU32;
+                                    VF_CALL<VfCopyA16W8HalfBlock16B>(
+                                        pDst0, pSrc, c1B, firstPart, dstC1StepU32, srcC1StepU32);
+                                    if (secondPart > 0U) {
+                                        auto* pDst1 = reinterpret_cast<__ubuf__ uint32_t*>(
+                                            ub0 + kUbDstOff + (dK1Base * pkN1 + dstN1 + 1U) * 512U) + dHalfU32;
+                                        VF_CALL<VfCopyA16W8HalfBlock16B>(
+                                            pDst1, pSrc + firstPart * 8U, c1B, secondPart, dstC1StepU32, srcC1StepU32);
+                                    }
                                 }
+                                ++tapIdx;
+                            }
+                        }
+                    } else {
+                        const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                        const uint32_t dr0 = static_cast<uint32_t>(bboxQh - static_cast<int32_t>(pd.qh_max));
+                        const uint32_t dc0 = static_cast<uint32_t>(bboxQw - static_cast<int32_t>(pd.qw_max));
+                        const uint32_t srcC1StepU32 = nTaps * 128U;
+                        uint32_t tapIdx = 0U;
+                        for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
+                            const uint32_t br = dr0 + th * pd.sub_dilh;
+                            for (uint32_t tw = 0U; tw < pd.sub_kw; ++tw) {
+                                const uint32_t bc = dc0 + tw * pd.sub_dilw;
+                                const uint32_t bSlot = br * bboxKw + bc;
+                                auto* pSrc = reinterpret_cast<__ubuf__ uint32_t*>(ub0 + (pd.w_off_bytes + tapIdx) * 512U);
+                                if (curNReal == 16U) {
+                                    VF_CALL<VfCopyFractals512B>(
+                                        reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + (bSlot * pkN1 + dstN1) * 512U),
+                                        pSrc, c1B, dstC1StepU32, srcC1StepU32);
+                                } else {
+                                    copyFractalRows32B(
+                                        reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + (bSlot * pkN1 + dstN1) * 512U + dstRowIn * 32U),
+                                        pSrc, c1B, firstPart, dstC1StepU32, srcC1StepU32);
+                                    if (secondPart > 0U) {
+                                        copyFractalRows32B(
+                                            reinterpret_cast<__ubuf__ uint32_t*>(ub0 + kUbDstOff + (bSlot * pkN1 + dstN1 + 1U) * 512U),
+                                            pSrc + firstPart * 8U, c1B, secondPart, dstC1StepU32, srcC1StepU32);
+                                    }
+                                }
+                                ++tapIdx;
                             }
                         }
                     }
-                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                    const uint32_t chunkOutBytes = curC1 * nTaps * curN1 * 512U;
-                    const uint32_t dstL1Off = l1WBase + pd.w_off_bytes + c1Start * nTaps * curN1 * 512U;
-                    CopyUbToL1(dstL1Off, kUbDstOff, chunkOutBytes);
-                    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                }
-#endif
-                if (c1Start + curC1 < c1_32_tot) {
-                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
                 }
             }
-            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            CopyUbToL1(l1WBase, kUbDstOff, outBytes);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            return;
         }
+
+        // Standard multi-phase weight loading: 1 single contiguous bulk GM -> L1 copy!
+        copyPolyWeightToL1(l1WBase, gCur, 0U, k1Tot, absN1Start, curNReal, curNPad16);
+        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+        WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
     };
 
     // Helper: horizontal interleave (sW in {1,2,3,4}) for 1 vertical phase row-block (NCDHW)
@@ -2108,14 +1653,13 @@ __aicore__ inline void CT_RUNNER_NAME(
         }
     }
 
-    auto computeOxSumFromL1W = [&](uint32_t l1WOff, uint32_t nTaps, uint32_t bStart16,
+    auto computeOxSumFromL1W = [&](uint32_t l1WOff, uint32_t kTotalFracs, uint32_t bStart16,
                                    uint32_t bRowStride16, uint32_t nTotalPad, uint32_t ubDstOff) __aicore__ {
         if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
-            const uint32_t kTotal = coutAlign * nTaps;
+            const uint32_t kTotal = kTotalFracs * 32U;
             if (nTotalPad == 0U || kTotal == 0U) {
                 return;
             }
-            const uint32_t kTotalFracs = kTotal / 32U;
             const uint32_t kStepL0A = (kTotalFracs < 64U) ? kTotalFracs : 64U;
             LocalTensor<ActT> l1OxT(TPosition::A1, kL1OxScratch, 1048576U);
             LocalTensor<WgtT> l1WT(TPosition::B1, l1WOff, 1048576U);
@@ -2175,7 +1719,7 @@ __aicore__ inline void CT_RUNNER_NAME(
             SetFlag<HardEvent::FIX_V>(EVENT_ID0);
             WaitFlag<HardEvent::FIX_V>(EVENT_ID0);
         } else {
-            (void)l1WOff; (void)nTaps; (void)bStart16; (void)bRowStride16; (void)nTotalPad; (void)ubDstOff;
+            (void)l1WOff; (void)kTotalFracs; (void)bStart16; (void)bRowStride16; (void)nTotalPad; (void)ubDstOff;
         }
     };
 
@@ -2183,9 +1727,14 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         uint32_t bRowStride16, uint32_t cLocal, uint32_t curNPad) __aicore__ {
         if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
             const uint32_t nVecs = (curNPad * 4U + 255U) / 256U;
+            if ((curNPad & 63U) != 0U) {
+                callZero256B(kUbTmp2Off, nVecs);
+                callZero256B(kUbTmp2Off + 1024U, nVecs);
+                PipeBarrier<PIPE_ALL>();
+            }
             CopyL1ToUb(kUbTmp2Off, kL1BiasOff + cLocal * 4U, curNPad * 4U);
             SetFlag<HardEvent::MTE1_V>(EVENT_ID0);
-            computeOxSumFromL1W(pWOff, nTaps, bStart16, bRowStride16, curNPad, kUbTmp2Off + 1024U);
+            computeOxSumFromL1W(pWOff, c1B * nTaps, bStart16, bRowStride16, curNPad, kUbTmp2Off + 1024U);
             WaitFlag<HardEvent::MTE1_V>(EVENT_ID0);
             VF_CALL<VfSubI32>(
                 reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmp2Off),
@@ -2205,11 +1754,8 @@ __aicore__ inline void CT_RUNNER_NAME(
     };
 
     for (uint32_t gi = gStart; gi < gStart + gCnt; ++gi) {
-        const uint32_t curCinCore = getGroupCinCore(gi);
-        const uint32_t gCoutReal = getGroupCoutReal(gi);
-        if (curCinCore == 0U || gCoutReal == 0U) {
-            continue;
-        }
+        const uint32_t curCinCore = cinCoreNom;
+        const uint32_t gCoutReal = coutG;
         const uint32_t curCinAlign16 = kOutIsNdhwc ? AlignUp16(curCinCore) : AlignUpUbFix(curCinCore);
         const uint32_t nTiles = phasePackAllN ? 1U : ((curCinAlign16 + nBlk - 1U) / nBlk);
         const bool btPerPhaseBias =
@@ -2224,7 +1770,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                 computeEmptyPhaseConst(curCinCore, hasBias);
             }
             CT_IF (weightInL1 && !perPhaseW) {
-                loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16);
             }
         } else {
             if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
@@ -2232,7 +1778,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     const uint32_t packedN = nPhases * curCinCore;
                     const uint32_t packedNPad = AlignUpUbFix(packedN);
                     const uint32_t wTaps = (engineId == CONV52_ENGINE_D_POLYPHASE) ? (bboxKh * bboxKw) : 1U;
-                    loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                    loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16);
                     callZero256B(512U, 1U);
                     PipeBarrier<PIPE_ALL>();
                     CT_IF (hasBias) {
@@ -2241,7 +1787,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                                curCinCore * 4U, curCinCore * 4U, AlignUp32(curCinCore * 4U));
                     }
                     PipeBarrier<PIPE_ALL>();
-                    computeOxSumFromL1W(l1WBase, wTaps, 0U, packedNPad / 16U, packedNPad, 0U);
+                    computeOxSumFromL1W(l1WBase, c1B * wTaps, 0U, packedNPad / 16U, packedNPad, 0U);
                     callZero256B(1024U, 2U);
                     VF_CALL<VfPhasePackOffsetBiasI32>(
                         reinterpret_cast<__ubuf__ int32_t*>(ub0 + 1024U),
@@ -2259,7 +1805,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     const uint32_t biasVecs = (curCinAlign16 * 4U + 255U) / 256U;
                     const uint32_t strideB = biasVecs * 256U;
                     if (btPerPhaseBias) {
-                        loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                        loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16);
                         // Keep all offset-comp buffers at >= 32 KiB so computeEmptyPhaseConst (writes [0..32 KiB)) never overlaps!
                         constexpr uint32_t kUbOrigBiasOff = 32768U;    // 32 KiB (4 KiB)
                         constexpr uint32_t kUbBiasPlusAllOff = 36864U; // 36 KiB (4 KiB)
@@ -2272,13 +1818,19 @@ __aicore__ inline void CT_RUNNER_NAME(
                             CopyL1ToUb(kUbOrigBiasOff, kL1BiasOff, curCinAlign16 * 4U);
                             PipeBarrier<PIPE_ALL>();
                         }
+                        const uint32_t bRowStrideGrp = curCinAlign16 / 16U;
+                        if ((curCinAlign16 & 63U) != 0U) {
+                            callZero256B(kUbOxPhBaseOff, nPhases * biasVecs);
+                            PipeBarrier<PIPE_ALL>();
+                        }
                         for (uint32_t p = 0U; p < nPhases; ++p) {
                             const ConvT52PhaseDesc& pd = phArr[p];
                             if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
                                 continue;
                             }
                             const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
-                            computeOxSumFromL1W(l1WBase + pd.w_off_bytes, nTaps, 0U, curCinAlign16 / 16U,
+                            const uint32_t pL1Off = l1WBase + pd.w_off_bytes * bRowStrideGrp * 512U;
+                            computeOxSumFromL1W(pL1Off, c1B * nTaps, 0U, bRowStrideGrp,
                                                 curCinAlign16, kUbOxPhBaseOff + p * strideB);
                             VF_CALL<VfAddI32>(
                                 reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
@@ -2321,46 +1873,34 @@ __aicore__ inline void CT_RUNNER_NAME(
                         CopyL1ToBT<int32_t>(0U, kL1BiasOff, nPhases * curCinAlign16, 0U);
                         PipeBarrier<PIPE_ALL>();
                     } else {
-                        // General fallback: compute biasPlusAll = origBias + offsetX * S_all over all hk*wk taps
+                        // General fallback: compute biasPlusAll = origBias + offsetX * S_all over all k1Tot fractals
                         // using free L1[0..512 KiB) BEFORE loading weights; keep biasPlusAll in kL1BiasOff.
                         callZero256B(0U, biasVecs);
                         callZero256B(4096U, biasVecs);
+                        callZero256B(8192U, 1U);
                         PipeBarrier<PIPE_ALL>();
                         CT_IF (hasBias) {
                             CopyL1ToUb(0U, kL1BiasOff, curCinAlign16 * 4U);
                             PipeBarrier<PIPE_ALL>();
                         }
-                        const uint64_t gWGrpBase = static_cast<uint64_t>(gi) * coutG * hkWk * cinG + cStart;
                         for (uint32_t nc = 0U; nc < curCinCore; nc += 64U) {
                             const uint32_t curN = ((curCinCore - nc) < 64U) ? (curCinCore - nc) : 64U;
                             const uint32_t curNPad = kOutIsNdhwc ? AlignUp16(curN) : AlignUpUbFix(curN);
-                            uint32_t tapsBatch = (512U * 1024U) / (coutAlign * curNPad);
-                            if (tapsBatch == 0U) {
-                                tapsBatch = 1U;
+                            const uint32_t curN1 = curNPad / 16U;
+                            const uint32_t absN1 = (cStart + nc) / 16U;
+                            uint32_t k1Chunk = 1024U / curN1;
+                            if (k1Chunk == 0U) {
+                                k1Chunk = 1U;
                             }
-                            if (tapsBatch > hkWk) {
-                                tapsBatch = hkWk;
+                            if (k1Chunk > k1Tot) {
+                                k1Chunk = k1Tot;
                             }
-                            for (uint32_t t0 = 0U; t0 < hkWk; t0 += tapsBatch) {
-                                const uint32_t curTaps = ((hkWk - t0) < tapsBatch) ? (hkWk - t0) : tapsBatch;
-                                const uint32_t l1Bytes = (coutAlign / 32U) * curTaps * (curNPad / 16U) * 512U;
-                                if (curN < curNPad) {
-                                    zeroL1Bytes(0U, l1Bytes);
-                                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-                                } else {
-                                    preZeroTrailingC1b(0U, curTaps, curNPad, gCoutReal);
-                                }
-                                for (uint32_t ti = 0U; ti < curTaps; ++ti) {
-                                    CopyDn2Nz<WgtT>(ti * curNPad * 32U,
-                                                    gW + gWGrpBase + nc + static_cast<uint64_t>(t0 + ti) * cinG,
-                                                    static_cast<uint16_t>(curN), gCoutReal,
-                                                    static_cast<uint64_t>(hkWk) * cinG,
-                                                    static_cast<uint16_t>(curTaps * curNPad));
-                                }
+                            for (uint32_t k1Off = 0U; k1Off < k1Tot; k1Off += k1Chunk) {
+                                const uint32_t curK1 = ((k1Tot - k1Off) < k1Chunk) ? (k1Tot - k1Off) : k1Chunk;
+                                copyPolyWeightToL1(0U, gi, k1Off, curK1, absN1, curN, curNPad);
                                 SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
                                 WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
-                                computeOxSumFromL1W(0U, curTaps, 0U, curNPad / 16U, curNPad, 8192U);
+                                computeOxSumFromL1W(0U, curK1, 0U, curN1, curNPad, 8192U);
                                 VF_CALL<VfAddI32>(
                                     reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U + nc * 4U),
                                     reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U + nc * 4U),
@@ -2384,7 +1924,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             computeEmptyPhaseConst(curCinCore, true);
                         }
                         CT_IF (weightInL1 && !perPhaseW) {
-                            loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                            loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16);
                         }
                     }
                 }
@@ -2566,7 +2106,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                         CT_IF (!weightInL1 && !perPhaseW) {
                             drainL0(l0Toggle);
                             PipeBarrier<PIPE_ALL>();
-                            loadMultiPhaseWeights(gi, cLocal, curNReal, curNPad16, gCoutReal);
+                            loadMultiPhaseWeights(gi, cLocal, curNReal, curNPad16);
                         }
                         CT_IF (isVecQuant) {
                             const uint32_t wantFpc = cLocal * 8U;
@@ -2577,20 +2117,25 @@ __aicore__ inline void CT_RUNNER_NAME(
                             }
                         }
 
+                        uint32_t curNdPhK1 = 0U;
                         for (uint32_t rh = 0U; rh < sH; ++rh) {
                             const uint32_t yRow0 = curA.yb0 * sH + rh;
                             if (yRow0 >= hi) {
-                                continue;
+                                break;
                             }
                             const uint32_t maxR = (hi - 1U - yRow0) / sH + 1U;
                             const uint32_t rValid = (curA.curRows < maxR) ? curA.curRows : maxR;
 
                             for (uint32_t rw = 0U; rw < sW; ++rw) {
+                                const ConvT52PhaseDesc pd = getPhaseDescAt(rh, rw);
+                                const uint32_t phK1Cur = isLargeStride ? curNdPhK1 : pd.w_off_bytes;
+                                if (pd.sub_kh > 0U && pd.sub_kw > 0U) {
+                                    curNdPhK1 += c1B * static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                                }
                                 if (rw >= wi) {
                                     continue;
                                 }
                                 const uint32_t validXb = (wi - 1U - rw) / sW + 1U;
-                                const ConvT52PhaseDesc pd = getPhaseDescAt(rh, rw);
 
                                 if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
                                     const uint32_t ubRowStrideB = AlignUp32(curNReal * static_cast<uint32_t>(sizeof(OutT)));
@@ -2616,10 +2161,12 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     CT_IF (perPhaseW) {
                                         drainL0(l0Toggle);
                                         PipeBarrier<PIPE_ALL>();
-                                        loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, gCoutReal, pd);
+                                        loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, phK1Cur, pd);
                                     }
                                     const uint32_t pIdx = rh * sW + rw;
-                                    const uint32_t pWOff = perPhaseW ? l1WBase : (l1WBase + pd.w_off_bytes);
+                                    const uint32_t pWOff = perPhaseW
+                                        ? l1WBase
+                                        : (l1WBase + pd.w_off_bytes * bRowStride16 * 512U);
                                     const uint32_t nTapsPh = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
                                     uint32_t cLocalBias = cLocal;
                                     CT_IF (kNeedOffsetComp) {
@@ -2822,7 +2369,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 drainGenPipe();
                                 PipeBarrier<PIPE_ALL>();
                             }
-                            loadMultiPhaseWeights(gi, cLocal, curNReal, curNPad16, gCoutReal);
+                            loadMultiPhaseWeights(gi, cLocal, curNReal, curNPad16);
                             CT_IF (hasEmptyPhase) {
                                 filledTmpMask = 0U;
                                 filledNoPackMask = 0U;
@@ -2839,11 +2386,12 @@ __aicore__ inline void CT_RUNNER_NAME(
                             }
                         }
 
+                        uint32_t curLsPhK1 = 0U;
                         #pragma nounroll
                         for (uint32_t rh = 0U; rh < sH; ++rh) {
                             const uint32_t yRow0 = curA.yb0 * sH + rh;
                             if (!stackBatches && yRow0 >= hi) {
-                                continue;
+                                break;
                             }
 
                             // Fastpath: all-empty rh row -> hoist invariant VfFillPerChannel across (bi, mt)
@@ -2910,12 +2458,16 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 const uint32_t validChunks128 = (curA.mReal + 127U) / 128U;
                                 for (uint32_t rw = 0U; rw < sW; ++rw) {
                                     const ConvT52PhaseDesc pd = getPhaseDescAt(rh, rw);
+                                    const uint32_t phK1Cur = curLsPhK1;
+                                    if (pd.sub_kh > 0U && pd.sub_kw > 0U) {
+                                        curLsPhK1 += c1B * static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                                    }
                                     if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
                                         callFillCh(genOffIn, cLocal, curNReal, ubM / kVecElems);
                                     } else {
                                         drainL0(l0Toggle);
                                         PipeBarrier<PIPE_ALL>();
-                                        loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, gCoutReal, pd);
+                                        loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, phK1Cur, pd);
                                         const uint32_t nTapsLs = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
                                         uint32_t cLocalBiasLs = cLocal;
                                         CT_IF (kNeedOffsetComp) {
@@ -3021,7 +2573,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 CT_IF (perPhaseW) {
                                     drainL0(l0Toggle);
                                     PipeBarrier<PIPE_ALL>();
-                                    loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, gCoutReal, pd);
+                                    loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, pd.w_off_bytes, pd);
                                 }
 
                                 const uint32_t cSlot = genDblL0C ? (cToggle & 1U) : 0U;
@@ -3030,7 +2582,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 if (!curUseUF && (genDblL0C ? (cToggle >= 2U) : (cToggle >= 1U))) {
                                     WaitFlag<HardEvent::FIX_M>(evC);
                                 }
-                                const uint32_t pWOff = perPhaseW ? l1WBase : (l1WBase + pd.w_off_bytes);
+                                const uint32_t pWOff = perPhaseW
+                                    ? l1WBase
+                                    : (l1WBase + pd.w_off_bytes * bRowStride16 * 512U);
                                 const uint32_t nTapsPh = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
                                 uint32_t cLocalBias = cLocal;
                                 CT_IF (kNeedOffsetComp) {

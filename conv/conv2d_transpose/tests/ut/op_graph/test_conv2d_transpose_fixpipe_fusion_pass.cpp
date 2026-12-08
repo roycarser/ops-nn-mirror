@@ -10,12 +10,14 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
 
 #include "../../../../common/tests/ut/op_graph/test_conv_fusion_pass_framework.h"
 #include "../../../op_graph/fusion_pass/conv2d_transpose_fixpipe_fusion_pass.h"
+#include "../../../op_graph/fusion_pass/conv2d_transpose_weight_transpose_fusion_pass.h"
 
 using namespace ge;
 using namespace es;
@@ -130,6 +132,32 @@ struct SetM1DequantConfig : public NodeConfig {
         return *this;
     }
 };
+
+struct ConstNodeConfig : public NodeConfig {
+    static ConstNodeConfig Basic(const std::string& nodeName, DataType dtype, Format format,
+                                 const std::vector<int64_t>& shape)
+    {
+        ConstNodeConfig cfg;
+        cfg.opType = "Const";
+        cfg.SetName(nodeName);
+        cfg.outputDefs = {{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}};
+        cfg.AddOutput(dtype, format, shape, "y");
+        return cfg;
+    }
+};
+
+void AttachConstData(TestGraph& builder, const std::string& nodeName, DataType dtype, Format format,
+                     const std::vector<int64_t>& shape, const void* rawData, size_t rawBytes)
+{
+    GNode node = builder.GetNode(nodeName);
+    TensorDesc desc(Shape(shape), format, dtype);
+    desc.SetOriginShape(Shape(shape));
+    desc.SetOriginFormat(format);
+    Tensor tensor(desc);
+    ASSERT_EQ(tensor.SetData(static_cast<const uint8_t*>(rawData), rawBytes), GRAPH_SUCCESS);
+    ASSERT_EQ(node.SetAttr("value", tensor), GRAPH_SUCCESS);
+    ASSERT_EQ(node.UpdateOutputDesc(0, desc), GRAPH_SUCCESS);
+}
 
 void RunPassAndCheck(GraphPtr& graph, Status expectRes, bool expectFused, bool expectDual = false)
 {
@@ -429,21 +457,33 @@ TEST_F(Conv2DTransposeFixpipeFusionPassTest, postCubeWithOtherConsumerSkip)
 }
 
 // Test 18: FP32 dequant output is converted to the FP16 ExtendConvTranspose output.
-// Skipping this fusion leaves Conv2DTranspose without an engine on the fuse SoC.
+// On fuse SoC, single-output Conv2DTranspose folds its Const filter offline into Polyphase-Native Fractal.
 TEST_F(Conv2DTransposeFixpipeFusionPassTest, fp32DequantOutputFusionSuccess)
 {
     TestGraph builder("fp32DequantOutputFusionSuccess");
+    const std::vector<int64_t> filterShape = {16, 32, 3, 3};
     auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
-                     .AddNode(Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32), {0, 1, 2})
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32), {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
                      .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT))
                      .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
                      .SetOutput("AscendDequant")
                      .Build();
+    std::vector<int8_t> filterData(16U * 32U * 3U * 3U, 1);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, filterData.data(), filterData.size());
     RunPassAndCheck(graph, SUCCESS, true);
     EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
     EXPECT_FALSE(GraphChecker::HasNode(graph, "AscendDequant"));
     GNode extendNode;
     ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    int64_t weightLayout = 0;
+    ASSERT_EQ(extendNode.GetAttr(AscendString(Conv2DTransposeFixpipeFusion::CONVT52_WEIGHT_LAYOUT_ATTR), weightLayout),
+              GRAPH_SUCCESS);
+    EXPECT_EQ(weightLayout, Conv2DTransposeFixpipeFusion::CONVT52_WEIGHT_LAYOUT_POLYPHASE);
+    TensorDesc filterDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(EXTEND_CONV_TRANSPOSE_FILTER_INDEX, filterDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(filterDesc.GetFormat(), FORMAT_FRACTAL_Z);
     TensorDesc outputDesc;
     ASSERT_EQ(extendNode.GetOutputDesc(0, outputDesc), GRAPH_SUCCESS);
     EXPECT_EQ(outputDesc.GetDataType(), DT_FLOAT16);
@@ -999,4 +1039,501 @@ TEST_F(Conv2DTransposeFixpipeFusionPassTest, dualPassthroughPrimaryUsesScale1)
     ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTransposeV2", extendNode));
     EXPECT_EQ(extendNode.GetInDataNodesAndPortIndexs(4).first, nullptr);
     EXPECT_NE(extendNode.GetInDataNodesAndPortIndexs(5).first, nullptr);
+}
+
+// ============================================================================
+// Chip 52 ("fuse") Single-Output Offline Polyphase-Native Fractal Weight Fold Tests
+// ============================================================================
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldA16W16ExactBytes)
+{
+    TestGraph builder("chip52PolyphaseFoldA16W16ExactBytes");
+    const int64_t coutG = 20;
+    const int64_t cinG = 18;
+    const int64_t hk = 4;
+    const int64_t wk = 4;
+    const std::vector<int64_t> filterShape = {coutG, cinG, hk, wk};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT16, DT_FLOAT16, DT_FLOAT16, FORMAT_NCHW,
+                                            {1, coutG, 4, 4}, filterShape, {1, cinG, 8, 8});
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("pads", std::vector<int64_t>{1, 1, 1, 1});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_FLOAT16, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+
+    std::vector<uint16_t> wRaw(static_cast<size_t>(coutG * cinG * hk * wk));
+    for (int64_t co = 0; co < coutG; ++co) {
+        for (int64_t ci = 0; ci < cinG; ++ci) {
+            for (int64_t kh = 0; kh < hk; ++kh) {
+                for (int64_t kw = 0; kw < wk; ++kw) {
+                    const size_t idx = static_cast<size_t>(((co * cinG + ci) * hk + kh) * wk + kw);
+                    wRaw[idx] = static_cast<uint16_t>((co * 31 + ci * 17 + kh * 5 + kw + 1) & 0x3FFF);
+                }
+            }
+        }
+    }
+    AttachConstData(builder, "FilterConst", DT_FLOAT16, FORMAT_NCHW, filterShape, wRaw.data(),
+                    wRaw.size() * sizeof(uint16_t));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    EXPECT_FALSE(GraphChecker::HasNode(graph, "RearrangeA16W8WeightFzOp"));
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    int64_t layoutAttr = 0;
+    ASSERT_EQ(extendNode.GetAttr(AscendString(Conv2DTransposeFixpipeFusion::CONVT52_WEIGHT_LAYOUT_ATTR), layoutAttr),
+              GRAPH_SUCCESS);
+    EXPECT_EQ(layoutAttr, Conv2DTransposeFixpipeFusion::CONVT52_WEIGHT_LAYOUT_POLYPHASE);
+
+    TensorDesc filterDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(EXTEND_CONV_TRANSPOSE_FILTER_INDEX, filterDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(filterDesc.GetDataType(), DT_FLOAT16);
+    EXPECT_EQ(filterDesc.GetFormat(), FORMAT_FRACTAL_Z);
+    EXPECT_EQ(filterDesc.GetOriginFormat(), FORMAT_NDHWC);
+    EXPECT_EQ(filterDesc.GetOriginShape().GetDims(), (std::vector<int64_t>{20, 1, 4, 4, 18}));
+    EXPECT_EQ(filterDesc.GetShape().GetDims(), (std::vector<int64_t>{32, 2, 16, 16}));
+
+    auto filterProd = extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_FILTER_INDEX);
+    ASSERT_NE(filterProd.first, nullptr);
+    AscendString prodType;
+    ASSERT_EQ(filterProd.first->GetType(prodType), GRAPH_SUCCESS);
+    EXPECT_EQ(prodType, AscendString("Const"));
+    Tensor foldedTensor;
+    ASSERT_EQ(filterProd.first->GetAttr("value", foldedTensor), GRAPH_SUCCESS);
+    ASSERT_EQ(foldedTensor.GetSize(), static_cast<size_t>(32 * 2 * 16 * 16 * 2));
+    const auto* folded = reinterpret_cast<const uint16_t*>(foldedTensor.GetData());
+
+    // Exact phase order for sH=sW=2, k=4, p=1:
+    // ph=0 -> kh in {3,1}; ph=1 -> kh in {2,0}; pw=0 -> kw in {3,1}; pw=1 -> kw in {2,0}
+    const std::vector<std::vector<int64_t>> khPh = {{3, 1}, {2, 0}};
+    const std::vector<std::vector<int64_t>> kwPh = {{3, 1}, {2, 0}};
+    int64_t k1Base = 0;
+    for (int64_t ph = 0; ph < 2; ++ph) {
+        for (int64_t pw = 0; pw < 2; ++pw) {
+            const int64_t nTaps = 4;
+            for (int64_t c1 = 0; c1 < 2; ++c1) {
+                int64_t tap = 0;
+                for (int64_t kh : khPh[static_cast<size_t>(ph)]) {
+                    for (int64_t kw : kwPh[static_cast<size_t>(pw)]) {
+                        const int64_t k1 = k1Base + c1 * nTaps + tap;
+                        for (int64_t n1 = 0; n1 < 2; ++n1) {
+                            for (int64_t n0 = 0; n0 < 16; ++n0) {
+                                const int64_t ci = n1 * 16 + n0;
+                                for (int64_t k0 = 0; k0 < 16; ++k0) {
+                                    const int64_t co = c1 * 16 + k0;
+                                    const uint16_t expected =
+                                        (ci < cinG && co < coutG)
+                                            ? wRaw[static_cast<size_t>(((co * cinG + ci) * hk + kh) * wk + kw)]
+                                            : 0U;
+                                    const size_t dst = static_cast<size_t>(((k1 * 2 + n1) * 16 + n0) * 16 + k0);
+                                    ASSERT_EQ(folded[dst], expected)
+                                        << "mismatch at k1=" << k1 << " n1=" << n1 << " n0=" << n0 << " k0=" << k0;
+                                }
+                            }
+                        }
+                        ++tap;
+                    }
+                }
+            }
+            k1Base += 2 * nTaps;
+        }
+    }
+    EXPECT_EQ(k1Base, 32);
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldA16W8OddTapPairingExactBytes)
+{
+    TestGraph builder("chip52PolyphaseFoldA16W8OddTapPairingExactBytes");
+    const int64_t coutG = 34;
+    const int64_t cinG = 20;
+    const int64_t hk = 3;
+    const int64_t wk = 3;
+    const std::vector<int64_t> filterShape = {coutG, cinG, hk, wk};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT16, DT_INT8, DT_FLOAT16, FORMAT_NCHW,
+                                            {1, coutG, 4, 4}, filterShape, {1, cinG, 8, 8});
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("pads", std::vector<int64_t>{1, 1, 1, 1});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+
+    std::vector<int8_t> wRaw(static_cast<size_t>(coutG * cinG * hk * wk));
+    for (size_t i = 0; i < wRaw.size(); ++i) {
+        wRaw[i] = static_cast<int8_t>(((static_cast<int>(i * 7 + 3) % 251) - 125));
+    }
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    EXPECT_FALSE(GraphChecker::HasNode(graph, "RearrangeA16W8WeightFzOp"));
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    TensorDesc filterDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(EXTEND_CONV_TRANSPOSE_FILTER_INDEX, filterDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(filterDesc.GetDataType(), DT_INT8);
+    EXPECT_EQ(filterDesc.GetFormat(), FORMAT_FRACTAL_Z);
+    // coutAlign = AlignUp(34, 32) = 64 -> c1B = 2, hk*wk = 9 -> K1_tot = 18; n1G = ceil(20/16) = 2
+    EXPECT_EQ(filterDesc.GetShape().GetDims(), (std::vector<int64_t>{18, 2, 16, 32}));
+
+    auto filterProd = extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_FILTER_INDEX);
+    ASSERT_NE(filterProd.first, nullptr);
+    Tensor foldedTensor;
+    ASSERT_EQ(filterProd.first->GetAttr("value", foldedTensor), GRAPH_SUCCESS);
+    ASSERT_EQ(foldedTensor.GetSize(), static_cast<size_t>(18 * 2 * 16 * 32));
+    const auto* folded = reinterpret_cast<const int8_t*>(foldedTensor.GetData());
+
+    // For k=3, s=2, p=1:
+    // ph=0 -> kh in {1} (1 tap); ph=1 -> kh in {2,0} (2 taps); pw=0 -> kw in {1}; pw=1 -> kw in {2,0}
+    // Phase (0,0) has T_p=1 (odd!), so c1_16=0..3 pair across c1_16 boundaries!
+    const std::vector<std::vector<int64_t>> khPh = {{1}, {2, 0}};
+    const std::vector<std::vector<int64_t>> kwPh = {{1}, {2, 0}};
+    int64_t k1Base = 0;
+    for (int64_t ph = 0; ph < 2; ++ph) {
+        for (int64_t pw = 0; pw < 2; ++pw) {
+            std::vector<std::pair<int64_t, int64_t>> taps;
+            for (int64_t kh : khPh[static_cast<size_t>(ph)]) {
+                for (int64_t kw : kwPh[static_cast<size_t>(pw)]) {
+                    taps.emplace_back(kh, kw);
+                }
+            }
+            const int64_t nTaps = static_cast<int64_t>(taps.size());
+            const int64_t k1Ph = 2 * nTaps; // c1B = 2
+            for (int64_t c1_16 = 0; c1_16 < 4; ++c1_16) {
+                for (int64_t t = 0; t < nTaps; ++t) {
+                    const int64_t halfIdx = c1_16 * nTaps + t;
+                    const int64_t k1 = k1Base + (halfIdx / 2);
+                    const int64_t half = halfIdx & 1;
+                    const int64_t kh = taps[static_cast<size_t>(t)].first;
+                    const int64_t kw = taps[static_cast<size_t>(t)].second;
+                    for (int64_t n1 = 0; n1 < 2; ++n1) {
+                        for (int64_t n0 = 0; n0 < 16; ++n0) {
+                            const int64_t ci = n1 * 16 + n0;
+                            for (int64_t c0 = 0; c0 < 16; ++c0) {
+                                const int64_t co = c1_16 * 16 + c0;
+                                const int8_t expected =
+                                    (ci < cinG && co < coutG)
+                                        ? wRaw[static_cast<size_t>(((co * cinG + ci) * hk + kh) * wk + kw)]
+                                        : 0;
+                                const size_t dst =
+                                    static_cast<size_t>(((k1 * 2 + n1) * 16 + n0) * 32 + half * 16 + c0);
+                                ASSERT_EQ(folded[dst], expected);
+                            }
+                        }
+                    }
+                }
+            }
+            k1Base += k1Ph;
+        }
+    }
+    EXPECT_EQ(k1Base, 18);
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldA8W8GroupedDilationWithEmptyPhases)
+{
+    TestGraph builder("chip52PolyphaseFoldA8W8GroupedDilationWithEmptyPhases");
+    const int64_t groups = 4;
+    const int64_t oriCout = 64;
+    const int64_t cinG = 12;
+    const int64_t hk = 3;
+    const int64_t wk = 3;
+    const std::vector<int64_t> filterShape = {oriCout, cinG, hk, wk};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                            {1, oriCout, 4, 4}, filterShape, {1, groups * cinG, 11, 11});
+    cfg.SetAttr("groups", groups);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("dilations", std::vector<int64_t>{1, 1, 2, 2});
+    cfg.SetAttr("pads", std::vector<int64_t>{0, 0, 0, 0});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                     .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                     .SetOutput("AscendDequant")
+                     .Build();
+
+    std::vector<int8_t> wRaw(static_cast<size_t>(oriCout * cinG * hk * wk), 5);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    TensorDesc filterDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(EXTEND_CONV_TRANSPOSE_FILTER_INDEX, filterDesc), GRAPH_SUCCESS);
+    // coutG = 16 -> coutAlign = 32 -> c1B = 1, hk*wk = 9 -> K1_tot = 9, G*K1_tot = 36, n1G = 1
+    EXPECT_EQ(filterDesc.GetFormat(), FORMAT_FRACTAL_Z);
+    EXPECT_EQ(filterDesc.GetOriginFormat(), FORMAT_NDHWC);
+    EXPECT_EQ(filterDesc.GetOriginShape().GetDims(), (std::vector<int64_t>{64, 1, 3, 3, 12}));
+    EXPECT_EQ(filterDesc.GetShape().GetDims(), (std::vector<int64_t>{36, 1, 16, 32}));
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldFp32NhwcFilterRneAndSharedConstImmutable)
+{
+    TestGraph builder("chip52PolyphaseFoldFp32NhwcFilterRneAndSharedConstImmutable");
+    const std::vector<int64_t> filterShape = {16, 2, 2, 16}; // NHWC: [Cout, H, W, Cin/G]
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT, DT_FLOAT, DT_FLOAT, FORMAT_NCHW,
+                                            {1, 16, 4, 4}, filterShape, {1, 16, 8, 8});
+    cfg.inputs[2].format = FORMAT_NHWC;
+    cfg.inputs[2].tensorDesc.SetFormat(FORMAT_NHWC);
+    cfg.inputs[2].tensorDesc.SetOriginFormat(FORMAT_NHWC);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_FLOAT, FORMAT_NHWC, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .AddRelu(ReluConfig::Basic("OtherConsumer", DT_FLOAT, FORMAT_NHWC, filterShape))
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .Connect("FilterConst", 0, "OtherConsumer", 0)
+                     .SetOutput("Conv2DTranspose")
+                     .SetOutput("OtherConsumer")
+                     .Build();
+
+    std::vector<float> wRaw(16U * 2U * 2U * 16U, 1.5f);
+    wRaw[0] = -2.25f;
+    AttachConstData(builder, "FilterConst", DT_FLOAT, FORMAT_NHWC, filterShape, wRaw.data(),
+                    wRaw.size() * sizeof(float));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    // Original shared Const node must remain untouched (DT_FLOAT, FORMAT_NHWC, original bytes).
+    GNode origConst = builder.GetNode("FilterConst");
+    TensorDesc origOutDesc;
+    ASSERT_EQ(origConst.GetOutputDesc(0, origOutDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(origOutDesc.GetDataType(), DT_FLOAT);
+    EXPECT_EQ(origOutDesc.GetFormat(), FORMAT_NHWC);
+    Tensor origVal;
+    ASSERT_EQ(origConst.GetAttr("value", origVal), GRAPH_SUCCESS);
+    ASSERT_EQ(origVal.GetSize(), wRaw.size() * sizeof(float));
+    EXPECT_FLOAT_EQ(reinterpret_cast<const float*>(origVal.GetData())[0], -2.25f);
+
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    TensorDesc filterDesc;
+    ASSERT_EQ(extendNode.GetInputDesc(EXTEND_CONV_TRANSPOSE_FILTER_INDEX, filterDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(filterDesc.GetDataType(), DT_FLOAT16);
+    EXPECT_EQ(filterDesc.GetFormat(), FORMAT_FRACTAL_Z);
+    EXPECT_EQ(filterDesc.GetShape().GetDims(), (std::vector<int64_t>{4, 1, 16, 16}));
+    auto foldedConst = extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_FILTER_INDEX).first;
+    ASSERT_NE(foldedConst, nullptr);
+    Tensor foldedVal;
+    ASSERT_EQ(foldedConst->GetAttr("value", foldedVal), GRAPH_SUCCESS);
+    // kh=0, kw=0 -> phase (0,0) has tap (kh=0,kw=0), ci=0, co=0 -> -2.25f in FP16 = 0xC080
+    const auto* fp16 = reinterpret_cast<const uint16_t*>(foldedVal.GetData());
+    EXPECT_EQ(fp16[0], static_cast<uint16_t>(0xC080));
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldPassOrderAndBiasScaleSlots)
+{
+    auto buildAndRun = [](bool runWeightTransFirst, std::vector<uint8_t>& outFoldedBytes) {
+        TestGraph builder("chip52PassOrder");
+        const std::vector<int64_t> filterShape = {32, 16, 2, 2};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT16, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 32, 4, 4}, filterShape, {1, 16, 8, 8})
+                       .WithBias(DT_INT32, {16});
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(cfg, {0, 1, 3})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                         .AddRelu(ReluConfig::Basic("Relu", DT_FLOAT16))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .Connect("AscendDequant", 0, "Relu", 0)
+                         .SetOutput("Relu")
+                         .Build();
+        std::vector<int8_t> wRaw(32U * 16U * 2U * 2U);
+        for (size_t i = 0; i < wRaw.size(); ++i) {
+            wRaw[i] = static_cast<int8_t>((static_cast<int>(i) % 127) - 63);
+        }
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+
+        if (runWeightTransFirst) {
+            CustomPassContext wtCtx;
+            Conv2DTransposeWeightTransFusionPass wtPass;
+            ASSERT_EQ(wtPass.Run(graph, wtCtx), SUCCESS);
+        }
+        RunPassAndCheck(graph, SUCCESS, true);
+        GNode extendNode;
+        ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+        EXPECT_NE(extendNode.GetInDataNodesAndPortIndexs(3).first, nullptr);
+        EXPECT_NE(extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_SCALE_INDEX).first, nullptr);
+        int64_t fusionMode = 0;
+        ASSERT_EQ(extendNode.GetAttr(AscendString("fusion_mode"), fusionMode), GRAPH_SUCCESS);
+        EXPECT_EQ(fusionMode, RELU_FUSION_MODE_VALUE);
+        auto foldedConst = extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_FILTER_INDEX).first;
+        ASSERT_NE(foldedConst, nullptr);
+        Tensor foldedVal;
+        ASSERT_EQ(foldedConst->GetAttr("value", foldedVal), GRAPH_SUCCESS);
+        outFoldedBytes.assign(foldedVal.GetData(), foldedVal.GetData() + foldedVal.GetSize());
+    };
+
+    std::vector<uint8_t> bytesWtFirst;
+    std::vector<uint8_t> bytesFixpipeOnly;
+    buildAndRun(true, bytesWtFirst);
+    buildAndRun(false, bytesFixpipeOnly);
+    ASSERT_FALSE(bytesWtFirst.empty());
+    EXPECT_EQ(bytesWtFirst, bytesFixpipeOnly);
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldFailClosedDynamicFilterNoDanglingFixpipe)
+{
+    TestGraph builder("chip52PolyphaseFoldFailClosedDynamicFilter");
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32), {0, 1, 2})
+                     .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                     .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                     .SetOutput("AscendDequant")
+                     .Build();
+    RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+    EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+    EXPECT_TRUE(GraphChecker::HasNode(graph, "AscendDequant"));
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldFailClosedNegativePadNoDanglingFixpipe)
+{
+    TestGraph builder("chip52PolyphaseFoldFailClosedNegativePad");
+    const std::vector<int64_t> filterShape = {16, 32, 3, 3};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32);
+    cfg.SetAttr("pads", std::vector<int64_t>{-1, 0, 0, 0});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                     .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                     .SetOutput("AscendDequant")
+                     .Build();
+    std::vector<int8_t> filterData(16U * 32U * 3U * 3U, 1);
+    AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, filterData.data(), filterData.size());
+    RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+    EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+    EXPECT_TRUE(GraphChecker::HasNode(graph, "AscendDequant"));
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldFailClosedOnUserTransposeDAndFractalZConst)
+{
+    // 1. Arbitrary user TransposeD upstream of Conv2DTranspose must NOT be silently bypassed.
+    {
+        TestGraph builder("chip52RejectUserTransposeD");
+        const std::vector<int64_t> filterShape = {16, 16, 3, 3};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 16, 4, 4}, filterShape, {1, 16, 8, 8});
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        NodeConfig trCfg;
+        trCfg.SetName("UserTransposeD");
+        trCfg.opType = "TransposeD";
+        trCfg.inputDefs = {{"x", CompliantNodeBuilder::kEsIrInputRequired, ""}};
+        trCfg.outputDefs = {{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}};
+        trCfg.AddInput(DT_INT8, FORMAT_NCHW, filterShape, "x").AddOutput(DT_INT8, FORMAT_NCHW, filterShape, "y");
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(trCfg)
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "UserTransposeD", 0)
+                         .Connect("UserTransposeD", 0, "Conv2DTranspose", 2)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .SetOutput("AscendDequant")
+                         .Build();
+        std::vector<int8_t> wRaw(16U * 16U * 3U * 3U, 3);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+        EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+    }
+
+    // 2. Physical FORMAT_FRACTAL_Z Const must NOT be reinterpreted as 4D OriginFormat.
+    {
+        TestGraph builder("chip52RejectFractalZConst");
+        const std::vector<int64_t> oriShape = {16, 16, 2, 2};
+        const std::vector<int64_t> fzShape = {4, 1, 16, 16};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT16, DT_FLOAT16, DT_FLOAT16, FORMAT_NCHW,
+                                                {1, 16, 4, 4}, oriShape, {1, 16, 8, 8});
+        cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_FLOAT16, FORMAT_FRACTAL_Z, fzShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .SetOutput("Conv2DTranspose")
+                         .Build();
+        GNode constNode = builder.GetNode("FilterConst");
+        TensorDesc fzDesc(Shape(fzShape), FORMAT_FRACTAL_Z, DT_FLOAT16);
+        fzDesc.SetOriginFormat(FORMAT_NCHW);
+        fzDesc.SetOriginShape(Shape(oriShape));
+        std::vector<uint16_t> wRaw(16U * 16U * 2U * 2U, 0x3C00U);
+        Tensor t(fzDesc);
+        t.SetData(reinterpret_cast<const uint8_t*>(wRaw.data()), wRaw.size() * sizeof(uint16_t));
+        constNode.SetAttr("value", t);
+        constNode.UpdateOutputDesc(0, fzDesc);
+        RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+    }
+
+    // 3. Unresolved padding="SAME" must fail closed before PostCube mutation.
+    {
+        TestGraph builder("chip52RejectSamePadding");
+        const std::vector<int64_t> filterShape = {16, 16, 3, 3};
+        auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_INT8, DT_INT8, DT_INT32, FORMAT_NCHW,
+                                                {1, 16, 4, 4}, filterShape, {1, 16, 8, 8});
+        cfg.SetAttr("padding", std::string("SAME"));
+        auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                         .AddNode(ConstNodeConfig::Basic("FilterConst", DT_INT8, FORMAT_NCHW, filterShape))
+                         .AddNode(cfg, {0, 1})
+                         .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                         .AddAscendDequant(AscendDequantConfig::Basic("AscendDequant", DT_FLOAT16))
+                         .Connect("Conv2DTranspose", 0, "AscendDequant", 0)
+                         .SetOutput("AscendDequant")
+                         .Build();
+        std::vector<int8_t> wRaw(16U * 16U * 3U * 3U, 1);
+        AttachConstData(builder, "FilterConst", DT_INT8, FORMAT_NCHW, filterShape, wRaw.data(), wRaw.size());
+        RunPassAndCheck(graph, GRAPH_NOT_CHANGED, false);
+        EXPECT_FALSE(GraphChecker::HasNode(graph, "FixPipe"));
+    }
+}
+
+TEST_F(Conv2DTransposeFixpipeFusionPassTest, chip52PolyphaseFoldHwcnExactBytesAndRneEdgeCases)
+{
+    TestGraph builder("chip52PolyphaseFoldHwcnExactBytesAndRneEdgeCases");
+    // HWCN: [Hk=2, Wk=2, Cin/G=16, Cout=16], FP32 -> FP16 RNE
+    const std::vector<int64_t> filterShape = {2, 2, 16, 16};
+    auto cfg = Conv2DTransposeConfig::Basic("Conv2DTranspose", DT_FLOAT, DT_FLOAT, DT_FLOAT, FORMAT_NCHW,
+                                            {1, 16, 4, 4}, filterShape, {1, 16, 8, 8});
+    cfg.inputs[2].format = FORMAT_HWCN;
+    cfg.inputs[2].tensorDesc.SetFormat(FORMAT_HWCN);
+    cfg.inputs[2].tensorDesc.SetOriginFormat(FORMAT_HWCN);
+    cfg.SetAttr("strides", std::vector<int64_t>{1, 1, 2, 2});
+    auto graph = builder.SetSoc(SocConfig("MC62", "Ascend950PR_9589", "fuse"))
+                     .AddNode(ConstNodeConfig::Basic("FilterConst", DT_FLOAT, FORMAT_HWCN, filterShape))
+                     .AddNode(cfg, {0, 1})
+                     .Connect("FilterConst", 0, "Conv2DTranspose", 2)
+                     .SetOutput("Conv2DTranspose")
+                     .Build();
+    std::vector<float> wRaw(2U * 2U * 16U * 16U, 0.0f);
+    // (kh=0, kw=0, ci=0, co=0) -> tie-to-even: 1.0 + 2^-11 = 1.00048828125f -> rounds to even 0x3C00 (1.0)
+    wRaw[0] = 1.00048828125f;
+    // (kh=0, kw=0, ci=0, co=1) -> tie-to-even odd LSB: 1.0 + 3*2^-11 = 1.00146484375f -> rounds up to 0x3C02
+    wRaw[1] = 1.00146484375f;
+    // (kh=0, kw=0, ci=0, co=2) -> subnormal 2^-24 -> 0x0001
+    wRaw[2] = 5.960464477539063e-8f;
+    // (kh=0, kw=0, ci=0, co=3) -> overflow 1e5f -> +Inf 0x7C00
+    wRaw[3] = 1e5f;
+    // (kh=1, kw=1, ci=5, co=7) -> phase (1,1), k1=3, n0=5, c0=7 -> -3.5f = 0xC300
+    wRaw[(((1U * 2U + 1U) * 16U + 5U) * 16U) + 7U] = -3.5f;
+    AttachConstData(builder, "FilterConst", DT_FLOAT, FORMAT_HWCN, filterShape, wRaw.data(),
+                    wRaw.size() * sizeof(float));
+
+    RunPassAndCheck(graph, SUCCESS, true);
+    GNode extendNode;
+    ASSERT_TRUE(GraphChecker::FindFirstNodeByOpType(graph, "ExtendConvTranspose", extendNode));
+    auto foldedConst = extendNode.GetInDataNodesAndPortIndexs(EXTEND_CONV_TRANSPOSE_FILTER_INDEX).first;
+    ASSERT_NE(foldedConst, nullptr);
+    Tensor foldedVal;
+    ASSERT_EQ(foldedConst->GetAttr("value", foldedVal), GRAPH_SUCCESS);
+    const auto* fp16 = reinterpret_cast<const uint16_t*>(foldedVal.GetData());
+    EXPECT_EQ(fp16[0], static_cast<uint16_t>(0x3C00));
+    EXPECT_EQ(fp16[1], static_cast<uint16_t>(0x3C02));
+    EXPECT_EQ(fp16[2], static_cast<uint16_t>(0x0001));
+    EXPECT_EQ(fp16[3], static_cast<uint16_t>(0x7C00));
+    // k1=3, n1=0, n0=5, c0=7 -> index ((3 * 1 + 0) * 16 + 5) * 16 + 7 = 855
+    EXPECT_EQ(fp16[855], static_cast<uint16_t>(0xC300));
 }

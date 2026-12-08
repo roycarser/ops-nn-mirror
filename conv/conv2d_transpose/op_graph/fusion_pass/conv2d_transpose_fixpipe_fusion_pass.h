@@ -58,6 +58,10 @@ constexpr int64_t REARRANGE_REVERSE_MODE = 1;
 // fixed shift value derived from the original filter dtype when the attr is absent/zero
 constexpr int64_t FIXED_SHIFT_VALUE_FP16 = 42;
 constexpr int64_t FIXED_SHIFT_VALUE_INT8 = 13;
+// Chip 52 offline Polyphase-Native Fractal weight layout marker (ExtendConvTranspose PrivateAttr idx 11)
+constexpr char const* CONVT52_WEIGHT_LAYOUT_ATTR = "_convt52_weight_layout";
+constexpr int64_t CONVT52_WEIGHT_LAYOUT_POLYPHASE = 1;
+
 // RearrangeA16W8WeightFzOp input "x" is at index 0
 constexpr int32_t REARRANGE_INPUT_X_INDEX = 0;
 
@@ -194,9 +198,18 @@ private:
     void ResolveRequantOffset();
     float ResolveRequantZeroPoint(const ge::GNode& setM1Node, const ge::GNode& postCubeNode) const;
 
-    // replacement graph input index of scale, must be consistent with the boundary index and
-    // keep continuous from 0 when the optional bias input is absent
+    // replacement graph input index of scale/scale1, must be consistent with the boundary
+    // index and keep continuous from 0 when the optional bias input is absent
     int64_t GetScaleGraphInputIndex() const;
+
+    // Chip 52 (cube_vector_combine == "fuse", single-output) offline Polyphase-Native Fractal
+    // weight folding: trace back to the original 4D Const weight (penetrating any legacy
+    // Reshape/TransposeD/ReFormat chain), fold into [G*K1_tot, N1_G, 16, C0_B] FRACTAL_Z bytes,
+    // and materialize as an independent Const node inside the Replacement subgraph.
+    bool PreparePolyphaseWeightFold(const ge::GNode& convTransposeNode);
+    bool CreateFoldedConstNode(ge::es::EsGraphBuilder& builder, const ge::TensorDesc& constDesc,
+                               const ge::Tensor& constTensor, const std::string& nodeName,
+                               ge::es::EsTensorHolder& constOutput);
 
     // subgraph boundary: conv2dtranspose(+postcube) inputs/outputs to replacement inputs/outputs
     std::unique_ptr<ge::fusion::SubgraphBoundary> ConstructBoundary(const ge::GNode& convTransposeNode);
@@ -248,6 +261,11 @@ private:
     // A16W8 weight trans scenario flag (resolved by NeedRearrangeWeightNode after the node attrs
     // are read), the RearrangeA16W8WeightFzOp host node is rebuilt in the replacement graph
     bool hasRearrangeWeight = false;
+
+    // Chip 52 single-output offline Polyphase-Native Fractal weight folding state
+    bool usePolyphaseWeightFold = false;
+    ge::TensorDesc polyWeightDesc;
+    ge::Tensor polyWeightTensor;
 
     // 9-bit encoded requant zero point ((zp & 0x1FF)) for the rebuilt SetM1Dequant offset
     // attr (resolved by ResolveRequantOffset before the replacement changes the graph), the

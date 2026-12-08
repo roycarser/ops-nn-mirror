@@ -15,8 +15,8 @@
  * Architecture & Engineering Summary:
  *   - Supports all Chip 52 dtype combinations (A16W16/A16W8/A8W8 -> FP16/INT8),
  *     optional bias (int32/half/float), optional scale (NO_QUANT/SCALAR_QUANT/VECTOR_QUANT),
- *     pre-ReLU fusion, asymmetric offset_x, custom fixed_shift_value, A16W8 FRACTAL_Z & NDHWC
- *     filters, NCDHW & NDHWC outputs, groups/enlarge, and arbitrary k/s/d/p.
+ *     pre-ReLU fusion, asymmetric offset_x, custom fixed_shift_value, offline Polyphase-Native
+ *     Fractal FRACTAL_Z filters, NCDHW & NDHWC outputs, grouped convolutions, and arbitrary k/s/d/p.
  *   - Automatically dispatches compile-time constexpr specialization when compiled under
  *     -DFORCE_TILING_CONST_PROPAGATION (std::is_empty<ExtendConvTransposeTilingData>::value)
  *     and shares the exact same source for dynamic GET_TILING_DATA builds.
@@ -57,8 +57,6 @@ constexpr uint32_t CONV52_FLAG_USE_UNIT_FLAG = 1U << 1;
 constexpr uint32_t CONV52_FLAG_STACK_BATCHES = 1U << 2;
 constexpr uint32_t CONV52_FLAG_WEIGHT_IN_L1 = 1U << 3;
 constexpr uint32_t CONV52_FLAG_PHASE_PACK_ALL_N = 1U << 4;
-constexpr uint32_t CONV52_FLAG_A16W8_FZ = 1U << 5;
-constexpr uint32_t CONV52_FLAG_DIRECT_BULK_W = 1U << 6;
 constexpr uint32_t CONV52_FLAG_PAD_COUT_C1A = 1U << 7;
 constexpr uint32_t CONV52_FLAG_DOUBLE_BUF_L1A = 1U << 8;
 constexpr uint32_t CONV52_FLAG_USE_L1_BANK_HALF = 1U << 9;
@@ -69,7 +67,7 @@ constexpr uint32_t CONV52_FLAG_HAS_BIAS = 1U << 13;
 constexpr uint32_t CONV52_FLAG_EN_RELU = 1U << 14;
 constexpr uint32_t CONV52_FLAG_OUT_NDHWC = 1U << 15;
 constexpr uint32_t CONV52_FLAG_PER_PHASE_W = 1U << 16;
-constexpr uint32_t CONV52_FLAG_GROUP_TAIL = 1U << 17;
+constexpr uint32_t CONV52_FLAG_POLYPHASE_WEIGHT = 1U << 18;
 
 using ActT = DTYPE_X;
 using WgtT = DTYPE_FILTER;
@@ -82,12 +80,12 @@ static constexpr bool kOutIsHalf = std::is_same<OutT, half>::value;
 static constexpr bool kIsA16W16 = kActIsHalf && kWgtIsHalf;
 static constexpr bool kIsA16W8 = kActIsHalf && !kWgtIsHalf;
 static constexpr bool kBiasIsInt32 = std::is_same<BiasT, int32_t>::value;
-static constexpr bool kFilterIsFz = (FORMAT_FILTER == FORMAT_FRACTAL_Z);
 static constexpr bool kOutIsNdhwc = (FORMAT_Y == FORMAT_NDHWC);
 
 static constexpr uint32_t kC0A = kActIsHalf ? 16U : 32U;
 static constexpr uint32_t kC0B = kWgtIsHalf ? 16U : 32U;
 static constexpr uint32_t kC0Eff = kC0B;
+static constexpr uint32_t kWFracElems = 512U / sizeof(WgtT);
 using IntlvT = typename std::conditional<kOutIsHalf, half, uint8_t>::type;
 static constexpr uint32_t kVecElems = 256U / sizeof(OutT);
 static constexpr uint32_t kUbFixAlign = (sizeof(OutT) == 1U) ? 32U : 16U;
@@ -107,7 +105,7 @@ struct ConvT52PhaseDesc {
     uint8_t rsv0;
     uint16_t out_h_cnt;
     uint16_t out_w_cnt;
-    uint32_t w_off_bytes;
+    uint32_t w_off_bytes; // group-relative starting K1 fractal index for this phase
 };
 
 __aicore__ inline constexpr uint32_t AlignUp16(uint32_t x) { return (x + 15U) & ~15U; }
@@ -490,46 +488,6 @@ __aicore__ inline void FixpipeL0cToUbI32(
         static_cast<uint64_t>(QuantMode_t::NoQuant), 0U, false, /*nz2ndEn=*/true,
         static_cast<uint64_t>(QuantMode_post::NoConv), 0, false, false, 0,
         false, false, false, false, false, /*nz2dnEn=*/false);
-}
-
-__aicore__ inline void CallRepackA16W8Pair(
-    __ubuf__ int32_t* pD, __ubuf__ int32_t* pS0, __ubuf__ int32_t* pS1,
-    uint32_t vecsPerK, uint32_t hMode)
-{
-    if (hMode == 1U && pS0 == pS1) {
-        VF_CALL<VfRepackA16W8Pair<4U>>(pD, pS0, pS1, vecsPerK);
-    } else if (hMode == 1U) {
-        VF_CALL<VfRepackA16W8Pair<1U>>(pD, pS0, pS1, vecsPerK);
-    } else if (hMode == 0U) {
-        VF_CALL<VfRepackA16W8Pair<0U>>(pD, pS0, pS1, vecsPerK);
-    } else if (hMode == 3U) {
-        VF_CALL<VfRepackA16W8Pair<3U>>(pD, pS0, pS1, vecsPerK);
-    } else {
-        VF_CALL<VfRepackA16W8Pair<2U>>(pD, pS0, pS1, vecsPerK);
-    }
-}
-
-template <uint32_t PairIdx, uint32_t NumPairs,
-          uint32_t kHkWk, uint32_t kHk, uint32_t kWk,
-          uint32_t kSubKh, uint32_t kSubKw, uint32_t kKhMax, uint32_t kStepKh,
-          uint32_t kKwMax, uint32_t kStepKw>
-__aicore__ inline void EmitRepackMultiC1Pairs(
-    __ubuf__ uint8_t* ub0, uint32_t kUbSrcOff, uint32_t kUbDstOff,
-    uint32_t kStrideBytes, uint32_t curC1, uint32_t curN1)
-{
-    if constexpr (PairIdx < NumPairs) {
-        constexpr RepackTapPair kP = ComputeRepackPair<
-            kHkWk, kHk, kWk, kSubKh, kSubKw, kKhMax, kStepKh, kKwMax, kStepKw>(PairIdx);
-        VF_CALL<VfRepackA16W8PairMultiC1<kHkWk, NumPairs, kP.mode>>(
-            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbDstOff + PairIdx * kStrideBytes),
-            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + kP.srcK0 * kStrideBytes),
-            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbSrcOff + kP.srcK1 * kStrideBytes),
-            curC1, curN1);
-        EmitRepackMultiC1Pairs<PairIdx + 1U, NumPairs,
-            kHkWk, kHk, kWk,
-            kSubKh, kSubKw, kKhMax, kStepKh, kKwMax, kStepKw>(
-            ub0, kUbSrcOff, kUbDstOff, kStrideBytes, curC1, curN1);
-    }
 }
 
 // Instantiate static (-DFORCE_TILING_CONST_PROPAGATION) & dynamic runners from one source file

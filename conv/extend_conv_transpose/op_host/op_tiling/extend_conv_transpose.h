@@ -38,8 +38,6 @@ enum ConvT52Flags : uint32_t {
     FLAG_STACK_BATCHES = 1U << 2,
     FLAG_WEIGHT_IN_L1 = 1U << 3,
     FLAG_PHASE_PACK_ALL_N = 1U << 4,
-    FLAG_A16W8_FZ = 1U << 5,
-    FLAG_DIRECT_BULK_W = 1U << 6,
     FLAG_PAD_COUT_C1A = 1U << 7,
     FLAG_DOUBLE_BUF_L1A = 1U << 8,
     FLAG_USE_L1_BANK_HALF = 1U << 9,
@@ -50,7 +48,7 @@ enum ConvT52Flags : uint32_t {
     FLAG_EN_RELU = 1U << 14,
     FLAG_OUT_NDHWC = 1U << 15,
     FLAG_PER_PHASE_W = 1U << 16,
-    FLAG_GROUP_TAIL = 1U << 17,
+    FLAG_POLYPHASE_WEIGHT = 1U << 18,
 };
 
 struct ConvT52HostInput {
@@ -60,8 +58,6 @@ struct ConvT52HostInput {
     uint32_t oriGroups = 1U;
     uint32_t oriCout = 16U;
     uint32_t oriCin = 16U;
-    uint32_t enlarge = 1U;
-    uint32_t realG = 1U;
     uint32_t ho = 1U;
     uint32_t wo = 1U;
     uint32_t hi = 1U;
@@ -79,7 +75,7 @@ struct ConvT52HostInput {
     uint32_t xBytes = 2U;
     uint32_t wBytes = 2U;
     uint32_t yBytes = 2U;
-    bool isFilterFz = false;
+    bool isPolyphaseWeight = true;
     bool isOutNdhwc = false;
     bool hasBias = false;
     bool enRelu = false;

@@ -17,6 +17,8 @@
 #include "conv2d_transpose_fixpipe_fusion_pass.h"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -129,6 +131,442 @@ bool GetQuantOffsetFromFixPipe(const GNode& postCubeNode, int32_t& zeroPoint)
     zeroPoint = static_cast<int32_t>(*static_cast<const float*>(static_cast<const void*>(offsetTensor.GetData())));
     return true;
 }
+
+constexpr int64_t kPolyN0 = 16;
+constexpr int64_t kPolyFp16C0 = 16;
+constexpr int64_t kPolyInt8C0 = 32;
+constexpr int64_t kPolyFractalBytes = 512;
+constexpr int32_t kMaxWeightTraceHops = 8;
+
+int64_t GcdI64(int64_t a, int64_t b)
+{
+    while (b != 0) {
+        int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a <= 0 ? 1 : a;
+}
+
+int64_t ModPosI64(int64_t a, int64_t b)
+{
+    int64_t r = a % b;
+    return r < 0 ? (r + b) : r;
+}
+
+int64_t CeilDivI64(int64_t a, int64_t b) { return (a + b - 1) / b; }
+
+int64_t AlignUpI64(int64_t a, int64_t align) { return CeilDivI64(a, align) * align; }
+
+uint16_t FloatToFp16Rne(float val)
+{
+    uint32_t bits = 0U;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000U);
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFU) - 127;
+    const uint32_t mant = bits & 0x007FFFFFU;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign | 0x7C00U |
+                                     (mant != 0U ? static_cast<uint16_t>((mant >> 13) | 1U) : 0U));
+    }
+    if (exp > 15) {
+        return static_cast<uint16_t>(sign | 0x7C00U);
+    }
+    if (exp >= -14) {
+        uint32_t hExp = static_cast<uint32_t>(exp + 15);
+        uint32_t hMant = mant >> 13;
+        const uint32_t rem = mant & 0x1FFFU;
+        if (rem > 0x1000U || (rem == 0x1000U && (hMant & 1U) != 0U)) {
+            ++hMant;
+            if (hMant == 0x0400U) {
+                hMant = 0U;
+                ++hExp;
+                if (hExp >= 31U) {
+                    return static_cast<uint16_t>(sign | 0x7C00U);
+                }
+            }
+        }
+        return static_cast<uint16_t>(sign | (hExp << 10) | hMant);
+    }
+    if (exp >= -24) {
+        const uint32_t fullMant = mant | 0x00800000U;
+        const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
+        uint32_t hMant = fullMant >> shift;
+        const uint32_t halfBit = 1U << (shift - 1U);
+        const uint32_t mask = (1U << shift) - 1U;
+        const uint32_t rem = fullMant & mask;
+        if (rem > halfBit || (rem == halfBit && (hMant & 1U) != 0U)) {
+            ++hMant;
+        }
+        return static_cast<uint16_t>(sign | hMant);
+    }
+    if (exp == -25 && mant != 0U) {
+        return static_cast<uint16_t>(sign | 0x0001U);
+    }
+    return sign;
+}
+
+bool TraceOriginalFilterConst(const GNode& convTransposeNode, GNodePtr& constNode, int32_t& constPort,
+                              TensorDesc& constDesc, Tensor& constTensor)
+{
+    bool hasWeightTransMarker = false;
+    (void)convTransposeNode.GetAttr("_nn_conv2d_transpose_weight_transposed", hasWeightTransMarker);
+    AscendString convNameAsc;
+    std::string wrapperPrefix;
+    if (convTransposeNode.GetName(convNameAsc) == GRAPH_SUCCESS && convNameAsc.GetString() != nullptr) {
+        wrapperPrefix = std::string(convNameAsc.GetString()) + "_weight_const_fold_";
+    }
+
+    auto cur = convTransposeNode.GetInDataNodesAndPortIndexs(FILTER_INDEX);
+    for (int32_t hop = 0; hop < kMaxWeightTraceHops; ++hop) {
+        if (cur.first == nullptr) {
+            return false;
+        }
+        AscendString curType;
+        if (cur.first->GetType(curType) != GRAPH_SUCCESS) {
+            return false;
+        }
+        if (curType == "Const" || curType == "Constant") {
+            if (cur.first->GetOutputDesc(cur.second, constDesc) != GRAPH_SUCCESS ||
+                cur.first->GetAttr("value", constTensor) != GRAPH_SUCCESS ||
+                constTensor.GetData() == nullptr || constTensor.GetSize() == 0U) {
+                return false;
+            }
+            constNode = cur.first;
+            constPort = cur.second;
+            return true;
+        }
+        // Only penetrate wrapper nodes synthesized by Conv2DTransposeWeightTransFusionPass
+        // (never bypass arbitrary user TransposeD/Reshape/ReFormat ops).
+        if (hasWeightTransMarker && !wrapperPrefix.empty() &&
+            (curType == "ReFormat" || curType == "Reshape" || curType == "TransposeD")) {
+            AscendString curNameAsc;
+            if (cur.first->GetName(curNameAsc) == GRAPH_SUCCESS && curNameAsc.GetString() != nullptr) {
+                const std::string curName(curNameAsc.GetString());
+                if (curName.compare(0U, wrapperPrefix.size(), wrapperPrefix) == 0) {
+                    cur = cur.first->GetInDataNodesAndPortIndexs(0);
+                    continue;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t& out)
+{
+    if (a != 0ULL && b > (std::numeric_limits<uint64_t>::max() / a)) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+struct PolyPhaseTapList {
+    std::vector<std::pair<int64_t, int64_t>> taps; // (kh, kw) in Load3Dv2 flipped order
+};
+
+bool FoldPolyphaseWeightConst(const TensorDesc& srcDesc, const Tensor& srcTensor, DataType xDtype, DataType wDtype,
+                              int64_t groups, int64_t sh, int64_t sw, int64_t dh, int64_t dw, int64_t pt, int64_t pl,
+                              TensorDesc& outDesc, Tensor& outTensor)
+{
+    constexpr int64_t kMaxPolyStride = 64;
+    constexpr int64_t kMaxPolyPhases = 256;
+    const bool isA16W16 = (xDtype == DT_FLOAT16 && wDtype == DT_FLOAT16);
+    const bool isA16W8 = (xDtype == DT_FLOAT16 && wDtype == DT_INT8);
+    const bool isA8W8 = (xDtype == DT_INT8 && wDtype == DT_INT8);
+    if (!isA16W16 && !isA16W8 && !isA8W8) {
+        return false;
+    }
+    if (groups <= 0 || sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0 || pt < 0 || pl < 0 ||
+        sh > kMaxPolyStride || sw > kMaxPolyStride || sh * sw > kMaxPolyPhases) {
+        return false;
+    }
+
+    Format srcFmt = srcDesc.GetFormat();
+    std::vector<int64_t> srcDims = srcDesc.GetShape().GetDims();
+    // Only fall back to OriginFormat/OriginShape when the physical storage format is generic ND/RESERVED.
+    // Never reinterpret already-transformed physical layouts (e.g. FRACTAL_Z, NC1HWC0) as 4D NCHW/NHWC.
+    if (srcFmt == FORMAT_ND || srcFmt == FORMAT_RESERVED) {
+        srcFmt = srcDesc.GetOriginFormat();
+        srcDims = srcDesc.GetOriginShape().GetDims();
+    }
+    if ((srcFmt != FORMAT_NCHW && srcFmt != FORMAT_NHWC && srcFmt != FORMAT_HWCN) || srcDims.size() != 4U) {
+        return false;
+    }
+    for (int64_t d : srcDims) {
+        if (d <= 0) {
+            return false;
+        }
+    }
+
+    int64_t oriCout = 0;
+    int64_t cinG = 0;
+    int64_t hk = 0;
+    int64_t wk = 0;
+    if (srcFmt == FORMAT_NCHW) {
+        oriCout = srcDims[0];
+        cinG = srcDims[1];
+        hk = srcDims[2];
+        wk = srcDims[3];
+    } else if (srcFmt == FORMAT_NHWC) {
+        oriCout = srcDims[0];
+        hk = srcDims[1];
+        wk = srcDims[2];
+        cinG = srcDims[3];
+    } else { // FORMAT_HWCN: [Hk, Wk, Cin/G, Cout]
+        hk = srcDims[0];
+        wk = srcDims[1];
+        cinG = srcDims[2];
+        oriCout = srcDims[3];
+    }
+    if (oriCout % groups != 0) {
+        return false;
+    }
+    const int64_t coutG = oriCout / groups;
+
+    const DataType srcDtype = srcDesc.GetDataType();
+    const size_t srcElemBytes = (srcDtype == DT_INT8) ? 1U :
+                                (srcDtype == DT_FLOAT16) ? 2U :
+                                (srcDtype == DT_FLOAT) ? 4U : 0U;
+    if (srcElemBytes == 0U) {
+        return false;
+    }
+    if ((wDtype == DT_INT8 && srcDtype != DT_INT8) ||
+        (wDtype == DT_FLOAT16 && srcDtype != DT_FLOAT16 && srcDtype != DT_FLOAT)) {
+        return false;
+    }
+    uint64_t totalSrcElems = 0ULL;
+    uint64_t expectedSrcBytes = 0ULL;
+    if (!CheckedMulU64(static_cast<uint64_t>(oriCout), static_cast<uint64_t>(cinG), totalSrcElems) ||
+        !CheckedMulU64(totalSrcElems, static_cast<uint64_t>(hk), totalSrcElems) ||
+        !CheckedMulU64(totalSrcElems, static_cast<uint64_t>(wk), totalSrcElems) ||
+        !CheckedMulU64(totalSrcElems, static_cast<uint64_t>(srcElemBytes), expectedSrcBytes) ||
+        srcTensor.GetSize() != expectedSrcBytes) {
+        return false;
+    }
+
+    const int64_t c0A = (xDtype == DT_FLOAT16) ? kPolyFp16C0 : kPolyInt8C0;
+    const int64_t c0B = (wDtype == DT_FLOAT16) ? kPolyFp16C0 : kPolyInt8C0;
+    const int64_t c0Eff = std::max(c0A, c0B);
+    const int64_t coutAlign = AlignUpI64(coutG, c0Eff);
+    const int64_t c1A = coutAlign / kPolyFp16C0;
+    const int64_t c1B = coutAlign / c0B;
+    const int64_t n1G = CeilDivI64(cinG, kPolyN0);
+
+    // Phase decomposition depends strictly on static (hk, wk, sh, sw, dh, dw, pt, pl)
+    const int64_t gh = GcdI64(sh, dh);
+    const int64_t gw = GcdI64(sw, dw);
+    const int64_t stepKh = sh / gh;
+    const int64_t stepKw = sw / gw;
+
+    std::vector<PolyPhaseTapList> activePhases;
+    activePhases.reserve(static_cast<size_t>(sh * sw));
+    int64_t k1Tot = 0;
+    for (int64_t ph = 0; ph < sh; ++ph) {
+        int64_t khCnt = 0;
+        int64_t khMax = 0;
+        for (int64_t k = 0; k < hk; ++k) {
+            if (ModPosI64(ph + pt - k * dh, sh) == 0) {
+                ++khCnt;
+                khMax = k;
+            }
+        }
+        if (khCnt == 0) {
+            continue;
+        }
+        for (int64_t pw = 0; pw < sw; ++pw) {
+            int64_t kwCnt = 0;
+            int64_t kwMax = 0;
+            for (int64_t k = 0; k < wk; ++k) {
+                if (ModPosI64(pw + pl - k * dw, sw) == 0) {
+                    ++kwCnt;
+                    kwMax = k;
+                }
+            }
+            if (kwCnt == 0) {
+                continue;
+            }
+            PolyPhaseTapList ptl;
+            ptl.taps.reserve(static_cast<size_t>(khCnt * kwCnt));
+            for (int64_t th = 0; th < khCnt; ++th) {
+                const int64_t kh = khMax - th * stepKh;
+                for (int64_t tw = 0; tw < kwCnt; ++tw) {
+                    const int64_t kw = kwMax - tw * stepKw;
+                    ptl.taps.emplace_back(kh, kw);
+                }
+            }
+            const int64_t tCnt = static_cast<int64_t>(ptl.taps.size());
+            k1Tot += isA16W8 ? ((c1A * tCnt) / 2) : (c1B * tCnt);
+            activePhases.push_back(std::move(ptl));
+        }
+    }
+    if (k1Tot <= 0 || k1Tot != c1B * hk * wk) {
+        return false;
+    }
+
+    uint64_t totalOutBytes = 0ULL;
+    if (!CheckedMulU64(static_cast<uint64_t>(groups), static_cast<uint64_t>(k1Tot), totalOutBytes) ||
+        !CheckedMulU64(totalOutBytes, static_cast<uint64_t>(n1G), totalOutBytes) ||
+        !CheckedMulU64(totalOutBytes, static_cast<uint64_t>(kPolyFractalBytes), totalOutBytes) ||
+        totalOutBytes == 0ULL || totalOutBytes > (1ULL << 30)) {
+        return false;
+    }
+    std::vector<uint8_t> foldedBytes(static_cast<size_t>(totalOutBytes), 0U);
+    const uint8_t* srcRaw = srcTensor.GetData();
+
+    auto srcElemIdx = [&](int64_t g, int64_t coutLocal, int64_t kh, int64_t kw, int64_t cinLocal) -> uint64_t {
+        const uint64_t coutAbs = static_cast<uint64_t>(g * coutG + coutLocal);
+        if (srcFmt == FORMAT_NCHW) {
+            return ((coutAbs * static_cast<uint64_t>(cinG) + static_cast<uint64_t>(cinLocal)) *
+                        static_cast<uint64_t>(hk) +
+                    static_cast<uint64_t>(kh)) *
+                       static_cast<uint64_t>(wk) +
+                   static_cast<uint64_t>(kw);
+        }
+        if (srcFmt == FORMAT_HWCN) {
+            return ((static_cast<uint64_t>(kh) * static_cast<uint64_t>(wk) + static_cast<uint64_t>(kw)) *
+                        static_cast<uint64_t>(cinG) +
+                    static_cast<uint64_t>(cinLocal)) *
+                       static_cast<uint64_t>(oriCout) +
+                   coutAbs;
+        }
+        return ((coutAbs * static_cast<uint64_t>(hk) + static_cast<uint64_t>(kh)) *
+                    static_cast<uint64_t>(wk) +
+                static_cast<uint64_t>(kw)) *
+                   static_cast<uint64_t>(cinG) +
+               static_cast<uint64_t>(cinLocal);
+    };
+
+    auto readFp16Bits = [&](uint64_t elemIdx) -> uint16_t {
+        if (srcDtype == DT_FLOAT16) {
+            uint16_t v = 0U;
+            std::memcpy(&v, srcRaw + elemIdx * 2ULL, sizeof(v));
+            return v;
+        }
+        float fv = 0.0f;
+        std::memcpy(&fv, srcRaw + elemIdx * 4ULL, sizeof(fv));
+        return FloatToFp16Rne(fv);
+    };
+
+    for (int64_t g = 0; g < groups; ++g) {
+        int64_t phK1Base = 0;
+        for (const auto& phase : activePhases) {
+            const int64_t tCnt = static_cast<int64_t>(phase.taps.size());
+            if (isA16W16) {
+                for (int64_t c1b = 0; c1b < c1B; ++c1b) {
+                    for (int64_t t = 0; t < tCnt; ++t) {
+                        const int64_t kh = phase.taps[static_cast<size_t>(t)].first;
+                        const int64_t kw = phase.taps[static_cast<size_t>(t)].second;
+                        const int64_t k1Abs = g * k1Tot + phK1Base + c1b * tCnt + t;
+                        for (int64_t n1 = 0; n1 < n1G; ++n1) {
+                            const uint64_t fracOff =
+                                (static_cast<uint64_t>(k1Abs) * static_cast<uint64_t>(n1G) +
+                                 static_cast<uint64_t>(n1)) *
+                                static_cast<uint64_t>(kPolyFractalBytes);
+                            for (int64_t n0 = 0; n0 < kPolyN0; ++n0) {
+                                const int64_t cinLocal = n1 * kPolyN0 + n0;
+                                if (cinLocal >= cinG) {
+                                    break;
+                                }
+                                uint8_t* rowPtr = foldedBytes.data() + fracOff + static_cast<uint64_t>(n0) * 32ULL;
+                                for (int64_t c0 = 0; c0 < kPolyFp16C0; ++c0) {
+                                    const int64_t coutLocal = c1b * kPolyFp16C0 + c0;
+                                    if (coutLocal >= coutG) {
+                                        break;
+                                    }
+                                    const uint16_t hBits = readFp16Bits(srcElemIdx(g, coutLocal, kh, kw, cinLocal));
+                                    std::memcpy(rowPtr + static_cast<uint64_t>(c0) * 2ULL, &hBits, sizeof(hBits));
+                                }
+                            }
+                        }
+                    }
+                }
+                phK1Base += c1B * tCnt;
+            } else if (isA8W8) {
+                for (int64_t c1b = 0; c1b < c1B; ++c1b) {
+                    for (int64_t t = 0; t < tCnt; ++t) {
+                        const int64_t kh = phase.taps[static_cast<size_t>(t)].first;
+                        const int64_t kw = phase.taps[static_cast<size_t>(t)].second;
+                        const int64_t k1Abs = g * k1Tot + phK1Base + c1b * tCnt + t;
+                        for (int64_t n1 = 0; n1 < n1G; ++n1) {
+                            const uint64_t fracOff =
+                                (static_cast<uint64_t>(k1Abs) * static_cast<uint64_t>(n1G) +
+                                 static_cast<uint64_t>(n1)) *
+                                static_cast<uint64_t>(kPolyFractalBytes);
+                            for (int64_t n0 = 0; n0 < kPolyN0; ++n0) {
+                                const int64_t cinLocal = n1 * kPolyN0 + n0;
+                                if (cinLocal >= cinG) {
+                                    break;
+                                }
+                                uint8_t* rowPtr = foldedBytes.data() + fracOff + static_cast<uint64_t>(n0) * 32ULL;
+                                for (int64_t c0 = 0; c0 < kPolyInt8C0; ++c0) {
+                                    const int64_t coutLocal = c1b * kPolyInt8C0 + c0;
+                                    if (coutLocal >= coutG) {
+                                        break;
+                                    }
+                                    rowPtr[c0] = srcRaw[srcElemIdx(g, coutLocal, kh, kw, cinLocal)];
+                                }
+                            }
+                        }
+                    }
+                }
+                phK1Base += c1B * tCnt;
+            } else {
+                // A16W8: pair consecutive (c1_16, tap) 16B half-blocks strictly within this phase
+                const int64_t k1Ph = (c1A * tCnt) / 2;
+                for (int64_t k1 = 0; k1 < k1Ph; ++k1) {
+                    const int64_t u0 = 2 * k1;
+                    const int64_t u1 = u0 + 1;
+                    const int64_t c1a0 = u0 / tCnt;
+                    const int64_t t0 = u0 % tCnt;
+                    const int64_t c1a1 = u1 / tCnt;
+                    const int64_t t1 = u1 % tCnt;
+                    const int64_t kh0 = phase.taps[static_cast<size_t>(t0)].first;
+                    const int64_t kw0 = phase.taps[static_cast<size_t>(t0)].second;
+                    const int64_t kh1 = phase.taps[static_cast<size_t>(t1)].first;
+                    const int64_t kw1 = phase.taps[static_cast<size_t>(t1)].second;
+                    const int64_t k1Abs = g * k1Tot + phK1Base + k1;
+                    for (int64_t n1 = 0; n1 < n1G; ++n1) {
+                        const uint64_t fracOff =
+                            (static_cast<uint64_t>(k1Abs) * static_cast<uint64_t>(n1G) +
+                             static_cast<uint64_t>(n1)) *
+                            static_cast<uint64_t>(kPolyFractalBytes);
+                        for (int64_t n0 = 0; n0 < kPolyN0; ++n0) {
+                            const int64_t cinLocal = n1 * kPolyN0 + n0;
+                            if (cinLocal >= cinG) {
+                                break;
+                            }
+                            uint8_t* rowPtr = foldedBytes.data() + fracOff + static_cast<uint64_t>(n0) * 32ULL;
+                            for (int64_t c0 = 0; c0 < kPolyFp16C0; ++c0) {
+                                const int64_t cout0 = c1a0 * kPolyFp16C0 + c0;
+                                if (cout0 < coutG) {
+                                    rowPtr[c0] = srcRaw[srcElemIdx(g, cout0, kh0, kw0, cinLocal)];
+                                }
+                                const int64_t cout1 = c1a1 * kPolyFp16C0 + c0;
+                                if (cout1 < coutG) {
+                                    rowPtr[kPolyFp16C0 + c0] = srcRaw[srcElemIdx(g, cout1, kh1, kw1, cinLocal)];
+                                }
+                            }
+                        }
+                    }
+                }
+                phK1Base += k1Ph;
+            }
+        }
+    }
+
+    outDesc = TensorDesc();
+    outDesc.SetDataType(wDtype);
+    outDesc.SetOriginDataType(wDtype);
+    outDesc.SetOriginFormat(FORMAT_NDHWC);
+    outDesc.SetOriginShape(Shape({oriCout, 1, hk, wk, cinG}));
+    outDesc.SetFormat(FORMAT_FRACTAL_Z);
+    outDesc.SetShape(Shape({groups * k1Tot, n1G, kPolyN0, c0B}));
+    outTensor = Tensor(outDesc, foldedBytes);
+    return true;
+}
 } // namespace
 
 void Conv2DTransposeFixpipeFusionPass::InitMember()
@@ -147,6 +585,9 @@ void Conv2DTransposeFixpipeFusionPass::InitMember()
     firstOutputNode = nullptr;
     convTransposeOutputDesc = TensorDesc();
     hasRearrangeWeight = false;
+    usePolyphaseWeightFold = false;
+    polyWeightDesc = TensorDesc();
+    polyWeightTensor = Tensor();
     biasDesc = TensorDesc();
     outputDesc1 = TensorDesc();
     outputPadding = {0, 0, 0, 0};
@@ -955,18 +1396,120 @@ bool Conv2DTransposeFixpipeFusionPass::UpdateExtendConvTransposeDesc(GNode& exte
 
 int64_t Conv2DTransposeFixpipeFusionPass::GetScaleGraphInputIndex() const
 {
-    // the replacement graph input index must be continuous from 0, scale takes the bias index when
-    // the optional bias input is absent, it must be consistent between boundary and Replacement
+    // the replacement graph input index must be continuous from 0, so scale takes the bias slot
+    // when the optional bias input is absent
     return hasBias ? SCALE_INDEX : BIAS_INDEX;
 }
 
 int64_t Conv2DTransposeFixpipeFusionPass::GetScale1GraphInputIndex() const
 {
     // The boundary inputs are packed without gaps even if y0 has no scale0.
-    if (hasScale) {
-        return hasBias ? SCALE1_INDEX : SCALE_INDEX;
+    return BIAS_INDEX + (hasBias ? 1 : 0) + (hasScale ? 1 : 0);
+}
+
+bool Conv2DTransposeFixpipeFusionPass::PreparePolyphaseWeightFold(const GNode& convTransposeNode)
+{
+    GNodePtr origConstNode = nullptr;
+    int32_t origConstPort = 0;
+    TensorDesc origConstDesc;
+    Tensor origConstTensor;
+    if (!TraceOriginalFilterConst(convTransposeNode, origConstNode, origConstPort, origConstDesc, origConstTensor)) {
+        OP_LOGE(GetNodeType().GetString(),
+                "Chip 52 single-output ExtendConvTranspose requires static Const filter for offline polyphase fold.");
+        return false;
     }
-    return hasBias ? SCALE_INDEX : BIAS_INDEX;
+
+    if (convBpAttr.groups < 0) {
+        OP_LOGE(GetNodeType().GetString(), "Invalid negative groups=%ld for offline polyphase fold.",
+                static_cast<long>(convBpAttr.groups));
+        return false;
+    }
+    // Reject unresolved dynamic SAME/SAME_UPPER/SAME_LOWER padding modes (pads may be placeholder zeros)
+    AscendString padAttrStr;
+    if (convTransposeNode.GetAttr("padding", padAttrStr) == GRAPH_SUCCESS && padAttrStr.GetString() != nullptr) {
+        const std::string pStr(padAttrStr.GetString());
+        if (pStr == "SAME" || pStr == "SAME_UPPER" || pStr == "SAME_LOWER") {
+            OP_LOGE(GetNodeType().GetString(), "Unresolved padding=%s not eligible for offline polyphase fold.",
+                    pStr.c_str());
+            return false;
+        }
+    }
+    AscendString autoPadStr;
+    if (convTransposeNode.GetAttr("auto_pad", autoPadStr) == GRAPH_SUCCESS && autoPadStr.GetString() != nullptr) {
+        const std::string apStr(autoPadStr.GetString());
+        if (apStr == "SAME_UPPER" || apStr == "SAME_LOWER" || apStr == "SAME") {
+            OP_LOGE(GetNodeType().GetString(), "Unresolved auto_pad=%s not eligible for offline polyphase fold.",
+                    apStr.c_str());
+            return false;
+        }
+    }
+    const int64_t groups = (convBpAttr.groups == 0) ? 1 : convBpAttr.groups;
+    for (int64_t pVal : convBpAttr.pads) {
+        if (pVal < 0) {
+            OP_LOGE(GetNodeType().GetString(), "Invalid negative pad=%ld for offline polyphase fold.",
+                    static_cast<long>(pVal));
+            return false;
+        }
+    }
+
+    const bool isNcdhw = (convBpAttr.dataFormat == "NCDHW");
+    const bool isNdhwc = (convBpAttr.dataFormat == "NDHWC");
+    if (!isNcdhw && !isNdhwc) {
+        OP_LOGE(GetNodeType().GetString(), "Unsupported data_format=%s for offline polyphase fold.",
+                convBpAttr.dataFormat.c_str());
+        return false;
+    }
+    const int64_t sh = isNcdhw ? convBpAttr.strides[3] : convBpAttr.strides[2];
+    const int64_t sw = isNcdhw ? convBpAttr.strides[4] : convBpAttr.strides[3];
+    const int64_t dh = isNcdhw ? convBpAttr.dilations[3] : convBpAttr.dilations[2];
+    const int64_t dw = isNcdhw ? convBpAttr.dilations[4] : convBpAttr.dilations[3];
+    const int64_t pt = convBpAttr.pads[2];
+    const int64_t pl = convBpAttr.pads[4];
+
+    if (!FoldPolyphaseWeightConst(origConstDesc, origConstTensor, input1Desc.GetDataType(), input2Desc.GetDataType(),
+                                  groups, sh, sw, dh, dw, pt, pl, polyWeightDesc, polyWeightTensor)) {
+        OP_LOGE(GetNodeType().GetString(), "FoldPolyphaseWeightConst failed for node.");
+        return false;
+    }
+    // Cross-check folded oriCout against static x channel dim (defends against mismatched filter shapes)
+    const auto xDims = input1Desc.GetShape().GetDims();
+    if (xDims.size() == 4U) {
+        const int64_t xC = (input1Desc.GetFormat() == FORMAT_NHWC) ? xDims[3] : xDims[1];
+        const auto foldedOriDims = polyWeightDesc.GetOriginShape().GetDims();
+        if (xC > 0 && !foldedOriDims.empty() && foldedOriDims[0] != xC) {
+            OP_LOGE(GetNodeType().GetString(),
+                    "Folded filter Cout=%ld disagrees with input x C=%ld.",
+                    static_cast<long>(foldedOriDims[0]), static_cast<long>(xC));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Conv2DTransposeFixpipeFusionPass::CreateFoldedConstNode(EsGraphBuilder& builder, const TensorDesc& constDesc,
+                                                             const Tensor& constTensor, const std::string& nodeName,
+                                                             EsTensorHolder& constOutput)
+{
+    auto* innerGraph = builder.GetCGraphBuilder()->GetGraph();
+    OP_CHECK_IF(innerGraph == nullptr,
+                OP_LOGE(GetNodeType().GetString(), "Get inner graph of replacement builder failed."), return false);
+
+    ge::GNode constNode = ge::es::CompliantNodeBuilder(innerGraph)
+                              .OpType("Const")
+                              .Name(nodeName.c_str())
+                              .IrDefOutputs({{"y", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""}})
+                              .Build();
+    OP_CHECK_IF(constNode.UpdateOutputDesc(OUTPUT_INDEX, constDesc) != GRAPH_SUCCESS,
+                OP_LOGE(GetNodeType().GetString(), "Update folded Const output desc failed."), return false);
+    ge::Tensor mutableTensor = constTensor;
+    OP_CHECK_IF(constNode.SetAttr("value", mutableTensor) != GRAPH_SUCCESS,
+                OP_LOGE(GetNodeType().GetString(), "Set folded Const value attr failed."), return false);
+
+    auto* constOutHolder = builder.GetCGraphBuilder()->GetTensorHolderFromNode(constNode, OUTPUT_INDEX);
+    OP_CHECK_IF(constOutHolder == nullptr,
+                OP_LOGE(GetNodeType().GetString(), "Get folded Const output tensor holder failed."), return false);
+    constOutput = EsTensorHolder(constOutHolder);
+    return true;
 }
 
 bool Conv2DTransposeFixpipeFusionPass::BuildSetM1DequantNode(EsGraphBuilder& builder, EsTensorHolder& iScale,
@@ -1051,7 +1594,11 @@ bool Conv2DTransposeFixpipeFusionPass::BuildSetM1DequantNode(EsGraphBuilder& bui
 std::unique_ptr<SubgraphBoundary> Conv2DTransposeFixpipeFusionPass::ConstructBoundary(const GNode& convTransposeNode)
 {
     auto boundary = std::make_unique<SubgraphBoundary>();
-    // add conv2dtranspose required inputs: input_size, x, filter
+    // Always keep all 3 required Conv2DTranspose inputs (input_size, x, filter) on the
+    // SubgraphBoundary. Keeping filter as a boundary edge prevents SubgraphRewriter::Replace
+    // from pulling an upstream shared Const (or wrapper chain) into the replaced subgraph;
+    // when usePolyphaseWeightFold is true, the unused boundary input in Replacement detaches
+    // the old filter edge cleanly (shared Const stays intact; unreferenced Const is DCE'd).
     for (int64_t index = 0; index < static_cast<int64_t>(CONV2D_TRANSPOSE_INPUT_NUM); ++index) {
         FUSION_PASS_CHECK_NOLOG(!ConvFusionUtilsPassAlias::AddSubgraphInput(boundary, convTransposeNode, index, index),
                                 return nullptr);
@@ -1141,7 +1688,11 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                 OP_LOGE(GetNodeType().GetString(), "Get node name failed."), return nullptr);
 
     auto builder = EsGraphBuilder("replacement");
-    auto [iInputSize, iX, iFilter] = builder.CreateInputs<CONV2D_TRANSPOSE_INPUT_NUM>();
+    auto iInputSize = builder.CreateInput(INPUT_SIZE_INDEX);
+    auto iX = builder.CreateInput(X_INDEX);
+    // Keep boundary input 2 even when filter is folded into an internal Const so GE's
+    // SubgraphRewriter detaches the original filter edge cleanly without touching shared Consts.
+    auto iFilter = builder.CreateInput(FILTER_INDEX);
 
     // input side: unsqueeze x and filter to expand 2D input to 3D
     UnsqueezeNodeInfo unsqueezeXInfo;
@@ -1149,28 +1700,34 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                     builder, iX, input1Desc, nodeNamePrefix + "_Unsqueeze_0", unsqueezeXInfo, GetNodeType()),
                 OP_LOGE(GetNodeType().GetString(), "Create unsqueeze x node failed"), return nullptr);
 
-    // input side: unsqueeze x and filter to expand 2D input to 3D. A fractal filter (FRACTAL_Z/
-    // FRACTAL_Z_G) keeps its layout directly instead: the fractal layout of the D=1 3D filter is
-    // identical to the 2D one, so only the origin format is forced to NCHW and the filter input
-    // is connected to ExtendConvTranspose without the Unsqueeze node (migrated from the original
-    // fixpipe pass)
-    bool isFractalFilter = input2Desc.GetFormat() == ge::FORMAT_FRACTAL_Z ||
-                           input2Desc.GetFormat() == ge::FORMAT_FRACTAL_Z_G;
+    // input side: filter is either a freshly folded Polyphase-Native Fractal Const (Chip 52
+    // single-output fuse), a legacy fractal filter, or an unsqueezed 3D filter.
     UnsqueezeNodeInfo unsqueezeFilterInfo;
     TensorDesc filterInputDesc;
-    if (isFractalFilter) {
-        filterInputDesc = input2Desc;
-        filterInputDesc.SetOriginFormat(ge::FORMAT_NCHW);
+    EsTensorHolder filterInput;
+    if (usePolyphaseWeightFold) {
+        OP_CHECK_IF(!CreateFoldedConstNode(builder, polyWeightDesc, polyWeightTensor,
+                                           nodeNamePrefix + "_PolyphaseWeightConst", filterInput),
+                    OP_LOGE(GetNodeType().GetString(), "Create folded polyphase weight Const node failed"),
+                    return nullptr);
+        filterInputDesc = polyWeightDesc;
     } else {
-        OP_CHECK_IF(
-            !ConvBackpropFusionUtilsPass::CreateUnsqueezeNode(
-                builder, iFilter, input2Desc, nodeNamePrefix + "_Unsqueeze_1", unsqueezeFilterInfo, GetNodeType()),
-            OP_LOGE(GetNodeType().GetString(), "Create unsqueeze filter node failed"), return nullptr);
-        filterInputDesc = unsqueezeFilterInfo.outDesc;
+        bool isFractalFilter = input2Desc.GetFormat() == ge::FORMAT_FRACTAL_Z ||
+                               input2Desc.GetFormat() == ge::FORMAT_FRACTAL_Z_G;
+        if (isFractalFilter) {
+            filterInputDesc = input2Desc;
+            filterInputDesc.SetOriginFormat(ge::FORMAT_NCHW);
+        } else {
+            OP_CHECK_IF(
+                !ConvBackpropFusionUtilsPass::CreateUnsqueezeNode(
+                    builder, iFilter, input2Desc, nodeNamePrefix + "_Unsqueeze_1", unsqueezeFilterInfo, GetNodeType()),
+                OP_LOGE(GetNodeType().GetString(), "Create unsqueeze filter node failed"), return nullptr);
+            filterInputDesc = unsqueezeFilterInfo.outDesc;
+        }
+        filterInput = isFractalFilter ? iFilter :
+                                        EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(
+                                            unsqueezeFilterInfo.node, OUTPUT_INDEX));
     }
-    EsTensorHolder filterInput = isFractalFilter ? iFilter :
-                                                   EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(
-                                                       unsqueezeFilterInfo.node, OUTPUT_INDEX));
 
     // optional inputs: bias and scale, the index must be consistent with ConstructBoundary
     auto iBias = hasBias ? builder.CreateInput(BIAS_INDEX) : nullptr;
@@ -1331,6 +1888,7 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
     int64_t keepBiasDtype = (hasBias && biasDesc.GetDataType() == ge::DT_FLOAT) ? 1 : 0;
     // the dual output flag of ExtendConvTransposeV2 (migrated from the updated fixpipe pass)
     bool dualOutputAttr = true;
+    int64_t polyWeightLayoutAttr = CONVT52_WEIGHT_LAYOUT_POLYPHASE;
     OP_CHECK_IF(extendConvTransposeNode.SetAttr("strides", convBpAttr.strides) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("pads", convBpAttr.pads) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("dilations", convBpAttr.dilations) != GRAPH_SUCCESS ||
@@ -1342,6 +1900,9 @@ GraphUniqPtr Conv2DTransposeFixpipeFusionPass::Replacement(const GNode& convTran
                     extendConvTransposeNode.SetAttr("y_quant_mode", yQuantMode) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("fixed_shift_value", fixedShiftVal) != GRAPH_SUCCESS ||
                     extendConvTransposeNode.SetAttr("_keep_dtype", keepBiasDtype) != GRAPH_SUCCESS ||
+                    (usePolyphaseWeightFold &&
+                     extendConvTransposeNode.SetAttr(CONVT52_WEIGHT_LAYOUT_ATTR, polyWeightLayoutAttr) !=
+                         GRAPH_SUCCESS) ||
                     (isDualOutput && extendConvTransposeNode.SetAttr("dual_output", dualOutputAttr) != GRAPH_SUCCESS),
                 OP_LOGE(GetNodeType().GetString(), "Set attrs for ExtendConvTranspose failed."), return nullptr);
 
@@ -1440,6 +2001,20 @@ Status Conv2DTransposeFixpipeFusionPass::Run(GraphPtr& graph, CustomPassContext&
         OP_CHECK_IF(!GetNodeDesc(node), OP_LOGE(GetNodeType().GetString(), "GetNodeDesc failed."), return FAILED);
         OP_CHECK_IF(!GetNodeAttrs(node), OP_LOGE(GetNodeType().GetString(), "GetNodeAttrs failed."), return FAILED);
 
+        // On cube_vector_combine == "fuse", single-output Conv2DTranspose folds its static Const
+        // filter offline into Polyphase-Native Fractal BEFORE PostCubeFusionImpl mutates the graph
+        // (fail-closed if non-Const filter or invalid attrs, leaving zero dangling FixPipe nodes).
+        // Non-fuse SoCs (950/split) and dual-output ExtendConvTransposeV2 keep legacy behavior.
+        const auto convOutNodesPre = node.GetOutDataNodesAndPortIndexs(OUTPUT_INDEX);
+        if (IsCubeVectorFusePlatform() && convOutNodesPre.size() <= 1U) {
+            if (!PreparePolyphaseWeightFold(node)) {
+                OP_LOGW(GetNodeType().GetString(),
+                        "Offline Polyphase-Native Fractal weight fold not eligible on fuse SoC, skip this node.");
+                continue;
+            }
+            usePolyphaseWeightFold = true;
+        }
+
         // mark the multiple output ability on the conv2dtranspose node before the postcube
         // fusion so that PostCubeUtils creates one FixPipe branch per output path: without the
         // ability attr PostCubeUtils silently prunes the multi-consumer branches at the DFS
@@ -1449,8 +2024,8 @@ Status Conv2DTransposeFixpipeFusionPass::Run(GraphPtr& graph, CustomPassContext&
         PostCubeComm::SetPostCubeAbilityAttr(std::make_shared<GNode>(node), PostCubeAbilityType::SupportMultipleOutput);
 
         // A16W8 weight trans scenario flag, the RearrangeA16W8WeightFzOp host node is rebuilt in
-        // Replacement when the flag is set
-        hasRearrangeWeight = NeedRearrangeWeightNode();
+        // Replacement when the flag is set (bypassed when already folded into Polyphase-Native Fractal)
+        hasRearrangeWeight = usePolyphaseWeightFold ? false : NeedRearrangeWeightNode();
 
         // postcube fusion for the post nodes of conv2dtranspose, the graph may have been changed by
         // PostCubeUtils, so the conversion must be skipped when postcube fusion is not supported
@@ -1458,6 +2033,10 @@ Status Conv2DTransposeFixpipeFusionPass::Run(GraphPtr& graph, CustomPassContext&
         if (postCubeResult == PostCubeFusionResult::kSkipNode) {
             OP_LOGW(GetNodeType().GetString(), "PostCube fusion not supported, skip this node.");
             continue;
+        }
+        if (outputCase != Conv2DTransposeFixpipeFusion::OutputCase::SINGLE) {
+            usePolyphaseWeightFold = false;
+            hasRearrangeWeight = NeedRearrangeWeightNode();
         }
 
         hasPostCube = postCubeResult == PostCubeFusionResult::kFused;

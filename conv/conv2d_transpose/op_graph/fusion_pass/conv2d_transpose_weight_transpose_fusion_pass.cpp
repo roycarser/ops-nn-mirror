@@ -360,6 +360,31 @@ Status Conv2DTransposeWeightTransFusionPass::Run(GraphPtr& graph, CustomPassCont
         if (!PreparePlan(conv, filterDesc, plan)) {
             continue;
         }
+        // On cube_vector_combine == "fuse", single-output Conv2DTranspose is folded directly into
+        // Polyphase-Native Fractal Const inside Conv2DTransposeFixpipeFusionPass. Keep only
+        // UpdateDtypes (DT_FLOAT -> DT_FLOAT16 on conv & downstream AscendDequant) and skip
+        // inserting legacy Reshape/TransposeD/ReFormat nodes; dual-output Conv2DTranspose still
+        // creates ExtendConvTransposeV2 and retains legacy conversion.
+        const auto outNodes = conv.GetOutDataNodesAndPortIndexs(kOutputIndex);
+        TensorDesc xDesc;
+        bool supportedPolyDtypes = false;
+        if (conv.GetInputDesc(kXIndex, xDesc) == GRAPH_SUCCESS) {
+            const DataType xDt = xDesc.GetDataType();
+            const DataType wDt = filterDesc.GetDataType();
+            const bool xIsFloat = (xDt == DT_FLOAT16 || xDt == DT_FLOAT);
+            const bool wIsFloat = (wDt == DT_FLOAT16 || wDt == DT_FLOAT);
+            supportedPolyDtypes = (xIsFloat && wIsFloat) || (xIsFloat && wDt == DT_INT8) ||
+                                  (xDt == DT_INT8 && wDt == DT_INT8);
+        }
+        if (outNodes.size() <= 1U && supportedPolyDtypes) {
+            bool processedAttr = true;
+            if (!UpdateDtypes(conv, filterDesc) || conv.SetAttr(kProcessedAttr, processedAttr) != GRAPH_SUCCESS) {
+                OP_LOGE(kPassName, "Update dtypes for single-output fuse Conv2DTranspose failed.");
+                return FAILED;
+            }
+            ++changed;
+            continue;
+        }
         if (!InsertWeightConversion(*graph, conv, filterPair.first, filterPair.second, filterDesc, plan)) {
             OP_LOGE(kPassName, "Insert weight conversion failed.");
             return FAILED;

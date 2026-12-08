@@ -49,7 +49,8 @@ GNodePtr FindNode(const GraphPtr& graph, const char* type)
     return nullptr;
 }
 
-GraphPtr MakeGraph(int64_t groups, Format weightFormat, DataType xType, DataType weightType)
+GraphPtr MakeGraph(int64_t groups, Format weightFormat, DataType xType, DataType weightType,
+                   bool dualOutput = false, bool constFilter = true)
 {
     EsGraphBuilder builder("weight_transpose_test");
     auto size = builder.CreateInput(0, "input_size", DT_INT32, FORMAT_ND, {4});
@@ -57,14 +58,6 @@ GraphPtr MakeGraph(int64_t groups, Format weightFormat, DataType xType, DataType
     const std::vector<int64_t> weightShape = weightFormat == FORMAT_NCHW ? std::vector<int64_t>{64, 32, 3, 3} :
                                                                            std::vector<int64_t>{64, 3, 3, 32};
     auto* graph = builder.GetCGraphBuilder()->GetGraph();
-    auto weight = CompliantNodeBuilder(graph)
-                      .OpType("Const")
-                      .Name("weight")
-                      .IrDefOutputs({{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}})
-                      .InstanceOutputDataType("y", weightType)
-                      .InstanceOutputShape("y", weightShape)
-                      .InstanceOutputFormat("y", weightFormat)
-                      .Build();
     auto conv = CompliantNodeBuilder(graph)
                     .OpType("Conv2DTranspose")
                     .Name("conv")
@@ -79,17 +72,105 @@ GraphPtr MakeGraph(int64_t groups, Format weightFormat, DataType xType, DataType
     EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, *size.GetProducer(), size.GetProducerOutIndex(), conv, 0),
               GRAPH_SUCCESS);
     EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, *x.GetProducer(), x.GetProducerOutIndex(), conv, 1), GRAPH_SUCCESS);
-    EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, weight, 0, conv, 2), GRAPH_SUCCESS);
+    if (constFilter) {
+        auto weight = CompliantNodeBuilder(graph)
+                          .OpType("Const")
+                          .Name("weight")
+                          .IrDefOutputs({{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}})
+                          .InstanceOutputDataType("y", weightType)
+                          .InstanceOutputShape("y", weightShape)
+                          .InstanceOutputFormat("y", weightFormat)
+                          .Build();
+        EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, weight, 0, conv, 2), GRAPH_SUCCESS);
+    } else {
+        auto weight = builder.CreateInput(2, "weight_data", weightType, weightFormat, weightShape);
+        EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, *weight.GetProducer(), weight.GetProducerOutIndex(), conv, 2),
+                  GRAPH_SUCCESS);
+    }
     EXPECT_EQ(conv.SetAttr("groups", groups), GRAPH_SUCCESS);
-    auto y = EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(conv, 0));
-    return builder.BuildAndReset({y});
+    if (!dualOutput) {
+        auto y = EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(conv, 0));
+        return builder.BuildAndReset({y});
+    }
+    auto relu0 = CompliantNodeBuilder(graph)
+                     .OpType("Relu")
+                     .Name("relu0")
+                     .IrDefInputs({{"x", CompliantNodeBuilder::kEsIrInputRequired, ""}})
+                     .IrDefOutputs({{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}})
+                     .InstanceOutputDataType("y", DT_FLOAT16)
+                     .InstanceOutputShape("y", {1, 64, 8, 8})
+                     .InstanceOutputFormat("y", FORMAT_NCHW)
+                     .Build();
+    auto relu1 = CompliantNodeBuilder(graph)
+                     .OpType("Relu")
+                     .Name("relu1")
+                     .IrDefInputs({{"x", CompliantNodeBuilder::kEsIrInputRequired, ""}})
+                     .IrDefOutputs({{"y", CompliantNodeBuilder::kEsIrOutputRequired, ""}})
+                     .InstanceOutputDataType("y", DT_FLOAT16)
+                     .InstanceOutputShape("y", {1, 64, 8, 8})
+                     .InstanceOutputFormat("y", FORMAT_NCHW)
+                     .Build();
+    EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, conv, 0, relu0, 0), GRAPH_SUCCESS);
+    EXPECT_EQ(AddEdgeAndUpdatePeerDesc(*graph, conv, 0, relu1, 0), GRAPH_SUCCESS);
+    auto y0 = EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(relu0, 0));
+    auto y1 = EsTensorHolder(builder.GetCGraphBuilder()->GetTensorHolderFromNode(relu1, 0));
+    return builder.BuildAndReset({y0, y1});
 }
 } // namespace
 
-TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8NonGrouped)
+TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8SingleOutputConstDefersToPolyphaseFold)
 {
     SetPlatform("fuse");
-    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_INT8);
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_INT8, /*dualOutput=*/false, /*constFilter=*/true);
+    CustomPassContext context;
+    ops::Conv2DTransposeWeightTransFusionPass pass;
+    EXPECT_EQ(pass.Run(graph, context), SUCCESS);
+    auto conv = FindNode(graph, "Conv2DTranspose");
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+    EXPECT_EQ(FindNode(graph, "TransposeD"), nullptr);
+    EXPECT_EQ(FindNode(graph, "Reshape"), nullptr);
+    auto filterNode = conv->GetInDataNodesAndPortIndexs(2).first;
+    ASSERT_NE(filterNode, nullptr);
+    AscendString filterType;
+    ASSERT_EQ(filterNode->GetType(filterType), GRAPH_SUCCESS);
+    EXPECT_EQ(filterType, AscendString("Const"));
+    bool processed = false;
+    EXPECT_EQ(conv->GetAttr("_nn_conv2d_transpose_weight_transposed", processed), GRAPH_SUCCESS);
+    EXPECT_TRUE(processed);
+    EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
+}
+
+TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8GroupedSingleOutputConstDefersToPolyphaseFold)
+{
+    SetPlatform("fuse");
+    auto graph = MakeGraph(2, FORMAT_NHWC, DT_FLOAT16, DT_INT8, /*dualOutput=*/false, /*constFilter=*/true);
+    CustomPassContext context;
+    ops::Conv2DTransposeWeightTransFusionPass pass;
+    EXPECT_EQ(pass.Run(graph, context), SUCCESS);
+    auto conv = FindNode(graph, "Conv2DTranspose");
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+    EXPECT_EQ(FindNode(graph, "TransposeD"), nullptr);
+    EXPECT_EQ(FindNode(graph, "Reshape"), nullptr);
+    EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
+}
+
+TEST(Conv2DTransposeWeightTransFusionPassTest, OtherDtypeSingleOutputConstDefersToPolyphaseFold)
+{
+    SetPlatform("fuse");
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_FLOAT16, /*dualOutput=*/false, /*constFilter=*/true);
+    CustomPassContext context;
+    ops::Conv2DTransposeWeightTransFusionPass pass;
+    EXPECT_EQ(pass.Run(graph, context), SUCCESS);
+    EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+    EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
+}
+
+TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8NonGroupedDualOutputKeepsLegacyFzConversion)
+{
+    SetPlatform("fuse");
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_INT8, /*dualOutput=*/true, /*constFilter=*/true);
     CustomPassContext context;
     ops::Conv2DTransposeWeightTransFusionPass pass;
     EXPECT_EQ(pass.Run(graph, context), SUCCESS);
@@ -108,10 +189,10 @@ TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8NonGrouped)
     EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
 }
 
-TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8Grouped)
+TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8GroupedDualOutputKeepsLegacyFzConversion)
 {
     SetPlatform("fuse");
-    auto graph = MakeGraph(2, FORMAT_NHWC, DT_FLOAT16, DT_INT8);
+    auto graph = MakeGraph(2, FORMAT_NHWC, DT_FLOAT16, DT_INT8, /*dualOutput=*/true, /*constFilter=*/true);
     CustomPassContext context;
     ops::Conv2DTransposeWeightTransFusionPass pass;
     EXPECT_EQ(pass.Run(graph, context), SUCCESS);
@@ -131,10 +212,10 @@ TEST(Conv2DTransposeWeightTransFusionPassTest, A16W8Grouped)
     EXPECT_EQ(perm, (std::vector<int64_t>{0, 4, 1, 2, 3}));
 }
 
-TEST(Conv2DTransposeWeightTransFusionPassTest, OtherDtypeKeepsNhwcConversion)
+TEST(Conv2DTransposeWeightTransFusionPassTest, OtherDtypeDualOutputKeepsNhwcConversion)
 {
     SetPlatform("fuse");
-    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_FLOAT16);
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_FLOAT16, /*dualOutput=*/true, /*constFilter=*/true);
     CustomPassContext context;
     ops::Conv2DTransposeWeightTransFusionPass pass;
     EXPECT_EQ(pass.Run(graph, context), SUCCESS);
@@ -147,6 +228,16 @@ TEST(Conv2DTransposeWeightTransFusionPassTest, OtherDtypeKeepsNhwcConversion)
     EXPECT_EQ(desc.GetFormat(), FORMAT_NHWC);
 }
 
+TEST(Conv2DTransposeWeightTransFusionPassTest, DynamicFilterSingleOutputIsSkipped)
+{
+    SetPlatform("fuse");
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT16, DT_INT8, /*dualOutput=*/false, /*constFilter=*/false);
+    CustomPassContext context;
+    ops::Conv2DTransposeWeightTransFusionPass pass;
+    EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
+    EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+}
+
 TEST(Conv2DTransposeWeightTransFusionPassTest, SplitSocDoesNotChangeGraph)
 {
     SetPlatform("split");
@@ -155,4 +246,26 @@ TEST(Conv2DTransposeWeightTransFusionPassTest, SplitSocDoesNotChangeGraph)
     ops::Conv2DTransposeWeightTransFusionPass pass;
     EXPECT_EQ(pass.Run(graph, context), GRAPH_NOT_CHANGED);
     EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+}
+
+TEST(Conv2DTransposeWeightTransFusionPassTest, SingleOutputFp32UpdatesDtypesWithoutWrapperNodes)
+{
+    SetPlatform("fuse");
+    auto graph = MakeGraph(1, FORMAT_NCHW, DT_FLOAT, DT_FLOAT, /*dualOutput=*/false, /*constFilter=*/true);
+    CustomPassContext context;
+    ops::Conv2DTransposeWeightTransFusionPass pass;
+    EXPECT_EQ(pass.Run(graph, context), SUCCESS);
+    EXPECT_EQ(FindNode(graph, "ReFormat"), nullptr);
+    EXPECT_EQ(FindNode(graph, "TransposeD"), nullptr);
+    auto conv = FindNode(graph, "Conv2DTranspose");
+    ASSERT_NE(conv, nullptr);
+    TensorDesc xDesc;
+    TensorDesc yDesc;
+    ASSERT_EQ(conv->GetInputDesc(1, xDesc), GRAPH_SUCCESS);
+    ASSERT_EQ(conv->GetOutputDesc(0, yDesc), GRAPH_SUCCESS);
+    EXPECT_EQ(xDesc.GetDataType(), DT_FLOAT16);
+    EXPECT_EQ(yDesc.GetDataType(), DT_FLOAT16);
+    bool processed = false;
+    EXPECT_EQ(conv->GetAttr("_nn_conv2d_transpose_weight_transposed", processed), GRAPH_SUCCESS);
+    EXPECT_TRUE(processed);
 }

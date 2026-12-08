@@ -79,7 +79,7 @@ TILING_DATA_FIELD_DEF(uint32_t, m_split_gran);
 //            kh_max[39:32] | step_kh[47:40] | kw_max[55:48] | step_kw[63:56]
 //   ph_hi_P: qh_max[7:0] | qw_max[15:8] | flags_p[23:16] | rsv0[31:24] |
 //            out_h_cnt[47:32] | out_w_cnt[63:48]
-//   ph_woff_P: L1 weight byte offset for phase P
+//   ph_woff_P: group-relative starting K1 fractal index for phase P in Polyphase-Native Fractal weight
 TILING_DATA_FIELD_DEF(uint64_t, ph_lo_0);
 TILING_DATA_FIELD_DEF(uint64_t, ph_lo_1);
 TILING_DATA_FIELD_DEF(uint64_t, ph_lo_2);

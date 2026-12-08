@@ -37,6 +37,20 @@ constexpr size_t kGoptC1DhwDirectFzgIdx = 0;
 constexpr size_t kN1DirectFzgIdx = 1;
 constexpr size_t kN0DirectFzgIdx = 2;
 constexpr size_t kC0DirectFzgIdx = 3;
+constexpr size_t kConvT52WeightLayoutAttrIdx = 11;
+
+static bool IsConvT52PolyphaseWeightLayout(const gert::TilingContext* context, const optiling::OpTypeV2 opType)
+{
+    if (!IsSocVersionFuse(context) || opType != optiling::OpTypeV2::kExtendConvTranspose) {
+        return false;
+    }
+    const auto* attrs = context->GetAttrs();
+    if (attrs == nullptr || attrs->GetAttrNum() <= kConvT52WeightLayoutAttrIdx) {
+        return false;
+    }
+    const auto* layoutPtr = attrs->GetAttrPointer<int64_t>(kConvT52WeightLayoutAttrIdx);
+    return (layoutPtr != nullptr && *layoutPtr == 1);
+}
 
 bool CheckRangeInt64(int64_t value, int32_t value_low, int32_t value_up)
 {
@@ -1330,15 +1344,16 @@ static bool CalRealG(gert::TilingContext* context, Conv3dBpInputV2RunInfo& runIn
 {
     const bool enableFractalZ = EnableLoadB1FractalZ(context, runInfoV2.filterFormat, otherParams.a_dtype,
                                                      otherParams.b_dtype);
-    const bool enableFractalZGroup = enableFractalZ && runInfoV2.groups > 1;
+    const bool isPolyphaseWeight = IsConvT52PolyphaseWeightLayout(context, opType);
+    const bool enableFractalZGroup = enableFractalZ && !isPolyphaseWeight && runInfoV2.groups > 1;
     // A16W8 fractal_z 当前仅支持 filter 的逻辑 D=1。
     OP_CHECK_IF(enableFractalZ && otherParams.b_shape.d != 1,
                 CUBE_INNER_ERR_REPORT(context->GetNodeName(),
                                       "FRACTAL_Z filter only supports kernel_d == 1, but got kernel_d = %ld.",
                                       otherParams.b_shape.d),
                 return false);
-    // A16W8 fractal_z 仅支持完整加载 Hk/Wk。
-    OP_CHECK_IF(enableFractalZ && IsNeedTilingHkWk(context, runInfoV2, otherParams),
+    // A16W8 fractal_z 仅支持完整加载 Hk/Wk（Polyphase-Native Fractal 支持逐相位流式加载，放行）。
+    OP_CHECK_IF(enableFractalZ && !isPolyphaseWeight && IsNeedTilingHkWk(context, runInfoV2, otherParams),
                 CUBE_INNER_ERR_REPORT(context->GetNodeName(), "FRACTAL_Z filter does not support tiling Hk/Wk."),
                 return false);
 
@@ -1358,7 +1373,7 @@ static bool CalRealG(gert::TilingContext* context, Conv3dBpInputV2RunInfo& runIn
     int32_t dy_c_extend = MathUtil::Lcm(static_cast<int64_t>(dy_c_ori), dyAlign) / dy_c_ori;
     otherParams.multiple_extend = std::min(MathUtil::Lcm(dx_c_extend, dy_c_extend),
                                            static_cast<int64_t>(runInfoV2.groups));
-    if (IsArch51(context)) {
+    if (IsArch51(context) || isPolyphaseWeight) {
         otherParams.multiple_extend = 1;
     }
     runInfoV2.real_g = (static_cast<int64_t>(runInfoV2.groups) + otherParams.multiple_extend - 1) /
