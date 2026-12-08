@@ -105,6 +105,7 @@ __aicore__ inline void CT_RUNNER_NAME(
     if (blk >= coreNum) {
         return;
     }
+    InitChip52SysSprs();
 
     // Load tiling fields (100% constexpr under -DFORCE_TILING_CONST_PROPAGATION)
     CT_CONST uint32_t engineId = CT_FIELD(engine_id);
@@ -188,16 +189,27 @@ __aicore__ inline void CT_RUNNER_NAME(
     const uint32_t bdTotal = batch * depth;
     uint32_t bStart = 0U, bCnt = 0U;
     SplitEven(bdTotal, bDim, bIdx, bStart, bCnt);
+    CT_CONST uint32_t nSplitGran =
+        (!kOutIsNdhwc && (engineId == CONV52_ENGINE_C_SUBPIXEL || engineId == CONV52_ENGINE_D_POLYPHASE))
+            ? kUbFixAlign
+            : 16U;
     CT_CONST uint32_t n1G = (cinG + 15U) / 16U;
-    uint32_t n1Start = 0U, n1Core = 0U;
-    SplitEven(n1G, nDim, nIdx, n1Start, n1Core);
-    if (gCnt == 0U || bCnt == 0U || n1Core == 0U) {
+    CT_CONST uint32_t nUnitsG = (cinG + nSplitGran - 1U) / nSplitGran;
+    uint32_t nUnitStart = 0U, nUnitCore = 0U;
+    SplitEven(nUnitsG, nDim, nIdx, nUnitStart, nUnitCore);
+    if (gCnt == 0U || bCnt == 0U || nUnitCore == 0U) {
         return;
     }
 
-    const uint32_t cStart = n1Start * 16U;
-    const uint32_t cinCoreNom = (cStart + n1Core * 16U <= cinG) ? (n1Core * 16U) : (cinG - cStart);
-    const uint32_t cinCoreAlign16 = n1Core * 16U;
+    const uint32_t cStart = nUnitStart * nSplitGran;
+    const uint32_t cinCoreNom = (cStart >= cinG)
+                                    ? 0U
+                                    : (((cinG - cStart) < nUnitCore * nSplitGran) ? (cinG - cStart)
+                                                                                   : (nUnitCore * nSplitGran));
+    const uint32_t cinCoreAlign16 = nUnitCore * nSplitGran;
+    if (cinCoreNom == 0U) {
+        return;
+    }
     CT_CONST uint32_t coutAlign = (coutG + kC0Eff - 1U) / kC0Eff * kC0Eff;
     CT_CONST uint32_t cinTotal = oriCin;
     CT_CONST uint32_t coutTotal = oriCout;
@@ -211,14 +223,17 @@ __aicore__ inline void CT_RUNNER_NAME(
     __gm__ OutT* gY = reinterpret_cast<__gm__ OutT*>(y);
     __ubuf__ uint8_t* ub0 = reinterpret_cast<__ubuf__ uint8_t*>(0);
 
-    // Top 8 KiB of L1 reserved for bias/scale/zero (1016 KiB .. 1024 KiB)
-    constexpr uint32_t kL1BiasOff = 1040384U;     // 1016 KiB
-    constexpr uint32_t kL1ScaleOff = 1042432U;    // 1018 KiB
-    constexpr uint32_t kL1ZeroScratch = 1046528U; // 1022 KiB (2 KiB)
-    // UB scratch strictly below 248 KiB framework reservation (232 KiB .. 244 KiB)
+    // Top 16 KiB of L1 reserved for bias/scale/zero/offsetX scratch (1008 KiB .. 1024 KiB)
+    constexpr uint32_t kL1BiasOff = 1032192U;     // 1008 KiB (4 KiB = up to 1024 int32)
+    constexpr uint32_t kL1ScaleOff = 1036288U;    // 1012 KiB (8 KiB = up to 1024 uint64)
+    constexpr uint32_t kL1ZeroScratch = 1044480U; // 1020 KiB (2 KiB = 4 fractals)
+    constexpr uint32_t kL1OxScratch = 1046528U;   // 1022 KiB (1 KiB = 2 fractals of int8 offsetX)
+    constexpr uint32_t kL1BiasTmp = 1047552U;     // 1023 KiB (1 KiB = up to 256 int32 temp bias)
+    // UB scratch strictly below 248 KiB framework reservation (232 KiB .. 248 KiB)
     constexpr uint32_t kUbZeroOff = 232U * 1024U;  // 4 KiB
     constexpr uint32_t kUbConstOff = 236U * 1024U; // 4 KiB
     constexpr uint32_t kUbTmpSmOff = 240U * 1024U; // 4 KiB
+    constexpr uint32_t kUbTmp2Off = 244U * 1024U;  // 4 KiB
 
     // Configure invariant Fixpipe & Load3D SPRs ONCE at kernel prologue!
     SetFixpipeNz2ndFlag(1, 0, 0);
@@ -229,18 +244,21 @@ __aicore__ inline void CT_RUNNER_NAME(
         SetLoadDataPaddingValue<ActT>(static_cast<ActT>(0));
     }
     CT_IF (!isVecQuant) {
-        uint64_t rawDeq = isScalarQuant ? gScale[0] : 0x37800000ULL;
+        uint64_t rawDeq = 0x3F800000ULL;
+        CT_IF (isScalarQuant) {
+            GlobalTensor<uint64_t> scaleGm;
+            scaleGm.SetGlobalBuffer(gScale, 1U);
+            DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(scaleGm);
+            rawDeq = scaleGm.GetValue(0U);
+        }
         const uint8_t shiftVal = kIsA16W16 ? static_cast<uint8_t>(58U - fixedShiftVal) : 0U;
         if (shiftVal != 0U) {
             constexpr uint64_t kExpMask = 0xFFULL << 23;
-            if constexpr (kOutIsHalf) {
-                const uint64_t newExp = (127ULL - static_cast<uint64_t>(shiftVal)) & 0xFFULL;
-                rawDeq = (0x3F800000ULL & ~kExpMask) | (newExp << 23);
-            } else {
-                const uint64_t origExp = (rawDeq & kExpMask) >> 23;
-                const uint64_t newExp = (origExp - static_cast<uint64_t>(shiftVal)) & 0xFFULL;
-                rawDeq = (rawDeq & ~kExpMask) | (newExp << 23);
-            }
+            const uint64_t origExp = (rawDeq & kExpMask) >> 23;
+            const uint64_t newExp = (origExp - static_cast<uint64_t>(shiftVal)) & 0xFFULL;
+            rawDeq = (rawDeq & ~kExpMask) | (newExp << 23);
+        } else if (!isScalarQuant) {
+            rawDeq = 0x37800000ULL;
         }
         SetFixpipePreQuantFlag(rawDeq);
     }
@@ -266,11 +284,18 @@ __aicore__ inline void CT_RUNNER_NAME(
         VF_CALL<VfFillPerChannel<OutT, kOutIsHalf>>(pd, pc, nCh, vecs);
     };
 
+    CT_CONST bool kNeedOffsetComp =
+        std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value &&
+        (offsetX != 0) && (sH * sW > 1U) &&
+        (engineId == CONV52_ENGINE_C_SUBPIXEL || engineId == CONV52_ENGINE_D_POLYPHASE);
     CT_CONST bool kNeedZeroScratch =
         (hasEmptyPhase && !phasePackAllN) ||
         padCoutC1a ||
-        (((cinG & 15U) != 0U) && !phasePackAllN) ||
+        ((cinG % nSplitGran) != 0U) ||
+        (phasePackAllN && (((sH * sW * cinG) % kUbFixAlign) != 0U)) ||
         hasGroupTail ||
+        (hasBias && (((cinG * sizeof(BiasT)) & 63U) != 0U || ((nSplitGran * sizeof(BiasT)) & 63U) != 0U)) ||
+        kNeedOffsetComp ||
         (phasePackAllN && (engineId == CONV52_ENGINE_D_POLYPHASE) && !kFilterIsFz);
 
     CT_IF (kNeedZeroScratch) {
@@ -312,7 +337,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                 return 0U;
             }
             const uint32_t rem = gCin - cStart;
-            return (rem < n1Core * 16U) ? rem : (n1Core * 16U);
+            return (rem < nUnitCore * nSplitGran) ? rem : (nUnitCore * nSplitGran);
         }
     };
 
@@ -326,7 +351,7 @@ __aicore__ inline void CT_RUNNER_NAME(
         const uint64_t gChOff = static_cast<uint64_t>(gCur) * cinG + cStart;
         CT_CONST uint32_t nPh = phasePackAllN ? (sH * sW) : 1U;
         const uint32_t effN = curCinCore * nPh;
-        const uint32_t effN16 = AlignUp16(effN);
+        const uint32_t effNFix = (nSplitGran == 32U) ? AlignUpUbFix(effN) : AlignUp16(effN);
 
         CT_IF (phasePackAllN) {
             CT_IF (hasBias) {
@@ -353,30 +378,39 @@ __aicore__ inline void CT_RUNNER_NAME(
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             CT_IF (hasBias) {
-                CopyUbToL1(kL1BiasOff, kUbTmpSmOff + 512U, AlignUp32(effN16 * static_cast<uint32_t>(sizeof(BiasT))));
+                CopyUbToL1(kL1BiasOff, kUbTmpSmOff + 512U, AlignUp64(effNFix * static_cast<uint32_t>(sizeof(BiasT))));
             }
             CT_IF (isVecQuant) {
-                CopyUbToL1(kL1ScaleOff, kUbTmpSmOff + 1024U, effN16 * 8U);
+                CopyUbToL1(kL1ScaleOff, kUbTmpSmOff + 1024U, effNFix * 8U);
             }
             SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
             PipeBarrier<PIPE_ALL>();
             CT_IF (hasBias) {
-                CopyL1ToBT<BiasT>(0U, kL1BiasOff, effN16, btShiftVal);
+                CopyL1ToBT<BiasT>(0U, kL1BiasOff, effNFix, btShiftVal);
             }
             CT_IF (isVecQuant) {
-                CopyL1ToFB(0U, kL1ScaleOff, effN16 * 8U);
+                CopyL1ToFB(0U, kL1ScaleOff, effNFix * 8U);
             }
             PipeBarrier<PIPE_ALL>();
         } else {
-            const uint32_t bsN = (hasEmptyPhase && sizeof(OutT) == 1U) ? AlignUp32(curCinCore) : effN16;
-            if (curCinCore < bsN) {
-                CT_IF (hasBias) {
-                    zeroL1Bytes(kL1BiasOff, AlignUp64(bsN * static_cast<uint32_t>(sizeof(BiasT))));
+            const uint32_t bsN = (hasEmptyPhase && sizeof(OutT) == 1U) ? AlignUp32(curCinCore) : effNFix;
+            const uint32_t biasCopyBytes = AlignUp64(bsN * static_cast<uint32_t>(sizeof(BiasT)));
+            const uint32_t scaleCopyBytes = AlignUp64(bsN * 8U);
+            bool didZero = false;
+            CT_IF (hasBias) {
+                if (curCinCore * sizeof(BiasT) < biasCopyBytes) {
+                    zeroL1Bytes(kL1BiasOff, biasCopyBytes);
+                    didZero = true;
                 }
-                CT_IF (isVecQuant) {
-                    zeroL1Bytes(kL1ScaleOff, AlignUp64(bsN * 8U));
+            }
+            CT_IF (isVecQuant) {
+                if (curCinCore < bsN) {
+                    zeroL1Bytes(kL1ScaleOff, scaleCopyBytes);
+                    didZero = true;
                 }
+            }
+            if (didZero) {
                 SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
@@ -403,15 +437,21 @@ __aicore__ inline void CT_RUNNER_NAME(
     };
 
     // Helper: compute exact per-channel empty-phase constant via hardware 0*0+bias+quant+relu!
-    auto computeEmptyPhaseConst = [&](uint32_t curCinCore) __aicore__ {
-        const uint32_t emptyN = (sizeof(OutT) == 1U) ? AlignUp32(curCinCore) : AlignUp16(curCinCore);
+    // Uses mSize = kUbFixAlign (32B-aligned for both FP16 & INT8) into ub0+0 (free before main loop),
+    // then copies row 0 to kUbConstOff so FIX_L0C_TO_UB strictly satisfies 32B mSize & nSize alignment.
+    auto computeEmptyPhaseConst = [&](uint32_t curCinCore, bool effHasBias) __aicore__ {
+        const uint32_t emptyN = AlignUpUbFix(curCinCore);
         const uint32_t emptyN1 = emptyN / 16U;
+        const uint32_t emptyM = kUbFixAlign;
+        const uint32_t emptyM1 = emptyM / 16U;
         CopyUbToL1(kL1ZeroScratch, kUbZeroOff, 2048U);
         SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
         LocalTensor<ActT> l0AZero(TPosition::A2, 0U, 65536U / sizeof(ActT));
         LocalTensor<ActT> l1AZero(TPosition::A1, kL1ZeroScratch, 1048576U / sizeof(ActT));
-        LoadData(l0AZero, l1AZero, LoadData2DParamsV2(0, 0, 1, static_cast<uint16_t>(kC0Eff / kC0A), 1, 1, false, 0));
+        LoadData(l0AZero, l1AZero, LoadData2DParamsV2(
+            0, 0, static_cast<uint16_t>(emptyM1), static_cast<uint16_t>(kC0Eff / kC0A),
+            static_cast<uint16_t>(emptyM1), static_cast<uint16_t>(emptyM1), false, 0));
         LocalTensor<WgtT> l1BZero(TPosition::B1, kL1ZeroScratch, 1048576U / sizeof(WgtT));
         for (uint32_t ni = 0U; ni < emptyN1; ++ni) {
             LocalTensor<WgtT> l0BZero(TPosition::B2, ni * 512U, 65536U / sizeof(WgtT));
@@ -419,18 +459,25 @@ __aicore__ inline void CT_RUNNER_NAME(
         }
         SetFlag<HardEvent::MTE1_M>(EVENT_ID0);
         WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
-        RunMmad(0U, 0U, 0U, 0U, 16, static_cast<uint16_t>(kC0Eff), static_cast<uint16_t>(emptyN),
-                0U, hasBias, !hasBias, mmadShiftVal);
+        RunMmad(0U, 0U, 0U, 0U, static_cast<uint16_t>(emptyM), static_cast<uint16_t>(kC0Eff),
+                static_cast<uint16_t>(emptyN), 0U, effHasBias, !effHasBias, mmadShiftVal);
         SetFlag<HardEvent::M_FIX>(EVENT_ID0);
         WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
         CT_IF (isVecQuant) {
+            PipeBarrier<PIPE_FIX>();
             SetFpcScale(0U);
         }
         FixpipeL0cToUb(
-            reinterpret_cast<__ubuf__ OutT*>(ub0 + kUbConstOff), 0U,
-            static_cast<uint16_t>(emptyN), 1,
-            static_cast<uint16_t>(emptyN), 16,
+            reinterpret_cast<__ubuf__ OutT*>(ub0), 0U,
+            static_cast<uint16_t>(emptyN), static_cast<uint16_t>(emptyM),
+            static_cast<uint16_t>(emptyN), static_cast<uint16_t>(emptyM),
             false, /*nz2ndEn=*/true, /*nz2dnEn=*/false, fixQuantMode, preReluMode);
+        SetFlag<HardEvent::FIX_V>(EVENT_ID0);
+        WaitFlag<HardEvent::FIX_V>(EVENT_ID0);
+        VF_CALL<VfCopy256B>(
+            reinterpret_cast<__ubuf__ half*>(ub0 + kUbConstOff),
+            reinterpret_cast<__ubuf__ half*>(ub0),
+            AlignUp256(emptyN * static_cast<uint32_t>(sizeof(OutT))) / 256U);
         PipeBarrier<PIPE_ALL>();
     };
 
@@ -444,10 +491,10 @@ __aicore__ inline void CT_RUNNER_NAME(
         l0Toggle = 0U;
     };
 
-    // Helper: run K-blocked Load2D GEMM (Engines A & C) with persistent L0A/L0B DB & unitFlag=3
+    // Helper: run K-blocked Load2D GEMM (Engines A & C) with persistent L0A/L0B DB & unitFlag 2->3
     auto runGemmK = [&](uint32_t l1AOff, uint32_t l1BOff, uint32_t mPad16, uint32_t nBlkPad16,
                         uint32_t bStart16, uint32_t bRowStride16, uint32_t cLocal,
-                        uint32_t l0CSlotOff32, uint32_t kTotal, bool enUF, uint32_t& l0Toggle) __aicore__ {
+                        uint32_t l0CSlotOff32, uint32_t kTotal, bool enUF, bool useBiasRun, uint32_t& l0Toggle) __aicore__ {
         const uint32_t m1 = mPad16 / 16U;
         const uint32_t n1 = nBlkPad16 / 16U;
         LocalTensor<ActT> l1AT(TPosition::A1, l1AOff, 1048576U / sizeof(ActT));
@@ -479,23 +526,23 @@ __aicore__ inline void CT_RUNNER_NAME(
             SetFlag<HardEvent::MTE1_M>(ev);
             WaitFlag<HardEvent::MTE1_M>(ev);
 
-            const uint8_t uf = (enUF && (kb + 1U == nKBlocks)) ? 3U : 0U;
+            const uint8_t uf = enUF ? ((kb + 1U == nKBlocks) ? 3U : 2U) : 0U;
             RunMmad(l0CSlotOff32, aSlotOff, bSlotOff, cLocal,
                     static_cast<uint16_t>(mPad16), static_cast<uint16_t>(curK), static_cast<uint16_t>(nBlkPad16),
-                    uf, (kb == 0U) && hasBias, (kb == 0U) && !hasBias, mmadShiftVal);
+                    uf, (kb == 0U) && useBiasRun, (kb == 0U) && !useBiasRun, mmadShiftVal);
             SetFlag<HardEvent::M_MTE1>(ev);
             ++l0Toggle;
         }
     };
 
-    // Helper: run K-blocked Load3Dv2 Conv (Engines B & D) with hoisted SPR + persistent L0 DB + unitFlag=3
+    // Helper: run K-blocked Load3Dv2 Conv (Engines B & D) with hoisted SPR + persistent L0 DB + unitFlag 2->3
     auto runConv3DK = [&](uint32_t l1AOff, uint32_t l1BOff,
                           uint32_t l1H, uint32_t l1W,
                           uint32_t fH, uint32_t fW, uint32_t dilH, uint32_t dilW,
                           uint32_t padU, uint32_t padD, uint32_t padLIn, uint32_t padRIn,
                           uint32_t mStartPt, uint32_t mPad16, uint32_t nBlkPad16,
                           uint32_t bStart16, uint32_t bRowStride16, uint32_t cLocal,
-                          uint32_t l0CSlotOff32, bool enUF, uint32_t& l0Toggle) __aicore__ {
+                          uint32_t l0CSlotOff32, bool enUF, bool useBiasRun, uint32_t& l0Toggle) __aicore__ {
         const uint32_t m1 = mPad16 / 16U;
         const uint32_t n1 = nBlkPad16 / 16U;
         const uint32_t kTotal = coutAlign * fH * fW;
@@ -561,10 +608,10 @@ __aicore__ inline void CT_RUNNER_NAME(
             SetFlag<HardEvent::MTE1_M>(ev);
             WaitFlag<HardEvent::MTE1_M>(ev);
 
-            const uint8_t uf = (enUF && (kb + 1U == nKBlocks)) ? 3U : 0U;
+            const uint8_t uf = enUF ? ((kb + 1U == nKBlocks) ? 3U : 2U) : 0U;
             RunMmad(l0CSlotOff32, aSlotOff, bSlotOff, cLocal,
                     static_cast<uint16_t>(mPad16), static_cast<uint16_t>(curK), static_cast<uint16_t>(nBlkPad16),
-                    uf, (kb == 0U) && hasBias, (kb == 0U) && !hasBias, mmadShiftVal);
+                    uf, (kb == 0U) && useBiasRun, (kb == 0U) && !useBiasRun, mmadShiftVal);
             SetFlag<HardEvent::M_MTE1>(ev);
             ++l0Toggle;
         }
@@ -679,8 +726,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                 CopyDn2Nz<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(curNReal), gCoutReal,
                                 static_cast<uint64_t>(cinG), static_cast<uint16_t>(curNPad16));
             }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
         };
 
         for (uint32_t gi = gStart; gi < gStart + gCnt; ++gi) {
@@ -778,12 +825,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 WaitFlag<HardEvent::FIX_M>(evC);
                             }
                             runGemmK(aOff, l1WBase, mPad16, curNPad16, bStart16, bRowStride16,
-                                     cLocal, cOff32, coutAlign, useUnitFlag, l0Toggle);
+                                     cLocal, cOff32, coutAlign, useUnitFlag, hasBias, l0Toggle);
                             if (!useUnitFlag) {
                                 SetFlag<HardEvent::M_FIX>(evC);
                                 WaitFlag<HardEvent::M_FIX>(evC);
                             }
                             CT_IF (isVecQuant) {
+                                PipeBarrier<PIPE_FIX>();
                                 SetFpcScale(cLocal * 8U);
                             }
                             if constexpr (kOutIsNdhwc) {
@@ -875,8 +923,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(hkWk * curNPad16));
                 }
             }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             repackL1W_A16W8_Ndhwc(l1WBase, hkWk, curN1);
         };
 
@@ -943,8 +991,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             const uint32_t gmR1 = (hoMax + 1 < static_cast<int32_t>(ho)) ? ((hoMax + 1 > 0) ? static_cast<uint32_t>(hoMax + 1) : 1U) : ho;
                             const uint32_t l1H = (gmR1 > gmR0) ? (gmR1 - gmR0) : 1U;
                             const uint32_t padU = (hoMin < 0) ? static_cast<uint32_t>(-hoMin) : 0U;
-                            const uint32_t needH = spanRowsPad + effFH - 1U;
-                            const uint32_t padD = (needH > l1H + padU) ? (needH - l1H - padU) : 0U;
+                            const uint32_t padD = ComputeLoad3dPadD(l1H, padU, effFH, wi, c0, mPad16);
                             const uint32_t aOff = aSlot ? l1A1Off : 0U;
                             preZeroTrailingC1a(aOff, l1H * l1WCols, gCoutReal);
                             if (wShift == 0U) {
@@ -1003,12 +1050,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 runConv3DK(aOff, l1WBase, curInfo.l1H, l1WCols, fH, fW, dilH, dilW,
                                            curInfo.padU, curInfo.padD, padLConv, padRConv,
                                            curInfo.mStartPt, curInfo.mPad16, curNPad16,
-                                           bStart16, bRowStride16, cLocal, cOff32, useUnitFlag, l0Toggle);
+                                           bStart16, bRowStride16, cLocal, cOff32, useUnitFlag, hasBias, l0Toggle);
                                 if (!useUnitFlag) {
                                     SetFlag<HardEvent::M_FIX>(evC);
                                     WaitFlag<HardEvent::M_FIX>(evC);
                                 }
                                 CT_IF (isVecQuant) {
+                                    PipeBarrier<PIPE_FIX>();
                                     SetFpcScale(cLocal * 8U);
                                 }
                                 if constexpr (kOutIsNdhwc) {
@@ -1080,8 +1128,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             const uint32_t gmR1 = (hoMax + 1 < static_cast<int32_t>(ho)) ? static_cast<uint32_t>(hoMax + 1) : ho;
                             const uint32_t l1H = (gmR1 > gmR0) ? (gmR1 - gmR0) : 1U;
                             const uint32_t padU = (hoMin < 0) ? static_cast<uint32_t>(-hoMin) : 0U;
-                            const uint32_t needH = curRows + effFH - 1U;
-                            const uint32_t padD = (needH > l1H + padU) ? (needH - l1H - padU) : 0U;
+                            const uint32_t padD = ComputeLoad3dPadD(l1H, padU, effFH, wi, 0U, AlignUp16(curRows * wi));
                             const uint32_t aOff = aSlot ? l1A1Off : 0U;
                             preZeroTrailingC1a(aOff, l1H * l1WCols, gCoutReal);
                             if (wShift == 0U) {
@@ -1141,12 +1188,14 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 }
                                 runConv3DK(aOff, l1WBase, curInfo.l1H, l1WCols, fH, fW, dilH, dilW,
                                            curInfo.padU, curInfo.padD, padLConv, padRConv,
-                                           0U, mPad16, curNPad16, bStart16, bRowStride16, cLocal, cOff32, useUnitFlag, l0Toggle);
+                                           0U, mPad16, curNPad16, bStart16, bRowStride16, cLocal, cOff32,
+                                           useUnitFlag, hasBias, l0Toggle);
                                 if (!useUnitFlag) {
                                     SetFlag<HardEvent::M_FIX>(evC);
                                     WaitFlag<HardEvent::M_FIX>(evC);
                                 }
                                 CT_IF (isVecQuant) {
+                                    PipeBarrier<PIPE_FIX>();
                                     SetFpcScale(cLocal * 8U);
                                 }
                                 if constexpr (kOutIsNdhwc) {
@@ -1232,7 +1281,13 @@ __aicore__ inline void CT_RUNNER_NAME(
         const uint32_t absN1Start = (cStart + cLocOff) / 16U;
         const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
         if constexpr (!kFilterIsFz) {
-            preZeroTrailingC1b(l1WBase, nTaps, curNPad16, gCoutReal);
+            if (curNReal < curNPad16) {
+                zeroL1Bytes(l1WBase, (coutAlign / kC0B) * nTaps * curN1 * 512U);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            } else {
+                preZeroTrailingC1b(l1WBase, nTaps, curNPad16, gCoutReal);
+            }
             const uint64_t gWBase = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG + (cStart + cLocOff);
             uint32_t tapIdx = 0U;
             for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
@@ -1246,13 +1301,14 @@ __aicore__ inline void CT_RUNNER_NAME(
                     ++tapIdx;
                 }
             }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             repackL1W_A16W8_Ndhwc(l1WBase, nTaps, curN1);
         } else {
             constexpr uint32_t kUbSrcOff = 256U;
             constexpr uint32_t kUbDstOff = 116U * 1024U;
             const uint32_t c1_32_tot = coutAlign / 32U;
+            const uint32_t validN1 = (curNReal + 15U) / 16U;
             const uint32_t bytesPerC1 = hkWk * curN1 * 512U;
             uint32_t c1Chunk = (112U * 1024U) / bytesPerC1;
             if (c1Chunk == 0U) {
@@ -1269,8 +1325,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                 const uint32_t curC1 = ((c1_32_tot - c1Start) < c1Chunk) ? (c1_32_tot - c1Start) : c1Chunk;
                 const uint32_t srcK1Cnt = curC1 * hkWk;
                 const uint64_t srcOff = gWGrpOff + (static_cast<uint64_t>(c1Start) * hkWk * n1G + absN1Start) * 512U;
+                if (validN1 < curN1) {
+                    callZero256B(kUbSrcOff, (srcK1Cnt * curN1 * 512U) / 256U);
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                }
                 CopyGmToUbPad<WgtT>(kUbSrcOff, gW + srcOff, static_cast<uint16_t>(srcK1Cnt),
-                                    curN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
+                                    validN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -1317,8 +1378,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
                 }
             }
-            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
         }
     };
 
@@ -1330,10 +1391,16 @@ __aicore__ inline void CT_RUNNER_NAME(
 
         CT_IF (phasePackAllN) {
             const uint32_t packedN = nPhases * curNReal;
-            const uint32_t packedN16 = AlignUp16(packedN);
+            const uint32_t packedN16 = AlignUpUbFix(packedN);
             CT_IF (engineId == CONV52_ENGINE_C_SUBPIXEL) {
                 if constexpr (!kFilterIsFz) {
-                    preZeroTrailingC1b(l1WBase, 1U, packedN16, gCoutReal);
+                    if (packedN < packedN16) {
+                        zeroL1Bytes(l1WBase, (coutAlign / kC0B) * (packedN16 / 16U) * 512U);
+                        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    } else {
+                        preZeroTrailingC1b(l1WBase, 1U, packedN16, gCoutReal);
+                    }
                     const uint64_t gWOff = static_cast<uint64_t>(gCur) * coutG * hkWk * cinG;
                     CopyDn2Nz<WgtT>(l1WBase, gW + gWOff, static_cast<uint16_t>(packedN), gCoutReal,
                                     static_cast<uint64_t>(hkWk) * cinG, static_cast<uint16_t>(packedN16));
@@ -1349,7 +1416,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     const uint32_t outBytes = c1_32_tot * pkN1 * 512U;
-                    CT_IF (cinG == 16U && nDim == 1U) {
+                    CT_IF (cinG == 16U && nDim == 1U && packedN == packedN16) {
                         for (uint32_t c1_32 = 0U; c1_32 < c1_32_tot; ++c1_32) {
                             for (uint32_t p = 0U; p < nPhases; ++p) {
                                 const uint32_t kh = phArr[p].kh_max;
@@ -1367,7 +1434,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     } else {
                         callZero256B(ubDstOff, (outBytes + 255U) / 256U);
 #if CONVT52_STATIC_MODE
-                        constexpr uint32_t kDstC1StepC = (AlignUp16(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
+                        constexpr uint32_t kDstC1StepC = (AlignUpUbFix(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
                         constexpr uint32_t kSrcC1StepC = TilingT::hk * TilingT::wk * ((TilingT::cin_g + 15U) / 16U) * 128U;
                         for (uint32_t p = 0U; p < nPhases; ++p) {
                             const uint32_t kh = phArr[p].kh_max;
@@ -1456,8 +1523,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                             }
                         }
                     }
-                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-                    WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+                    WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
                     repackL1W_A16W8_Ndhwc(l1WBase, bboxHw, pkN1);
                     return;
                 } else {
@@ -1473,7 +1540,7 @@ __aicore__ inline void CT_RUNNER_NAME(
 #if CONVT52_STATIC_MODE
                     constexpr uint32_t kDstC1StepD =
                         (TilingT::bbox_kh * TilingT::bbox_kw) *
-                        (AlignUp16(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
+                        (AlignUpUbFix(TilingT::sh * TilingT::sw * TilingT::cin_g) / 16U) * 128U;
                     constexpr uint32_t kSrcC1StepD =
                         TilingT::hk * TilingT::wk * ((TilingT::cin_g + 15U) / 16U) * 128U;
                     for (uint32_t p = 0U; p < nPhases; ++p) {
@@ -1572,8 +1639,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     return;
                 }
             }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             return;
         }
 
@@ -1587,7 +1654,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                 }
                 const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
                 const uint32_t pL1Off = l1WBase + pd.w_off_bytes;
-                preZeroTrailingC1b(pL1Off, nTaps, curNPad16, gCoutReal);
+                if (curNReal < curNPad16) {
+                    zeroL1Bytes(pL1Off, (coutAlign / kC0B) * nTaps * curN1 * 512U);
+                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                } else {
+                    preZeroTrailingC1b(pL1Off, nTaps, curNPad16, gCoutReal);
+                }
                 uint32_t tapIdx = 0U;
                 for (uint32_t th = 0U; th < pd.sub_kh; ++th) {
                     const uint32_t kh = pd.kh_max - th * pd.step_kh;
@@ -1601,8 +1674,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     }
                 }
             }
-            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
             if constexpr (kIsA16W8) {
                 for (uint32_t p = 0U; p < nPhases; ++p) {
                     const ConvT52PhaseDesc& pd = phArr[p];
@@ -1616,6 +1689,7 @@ __aicore__ inline void CT_RUNNER_NAME(
             constexpr uint32_t kUbSrcOff = 256U;
             constexpr uint32_t kUbDstOff = 116U * 1024U;
             const uint32_t c1_32_tot = coutAlign / 32U;
+            const uint32_t validN1 = (curNReal + 15U) / 16U;
             const uint32_t bytesPerC1 = hkWk * curN1 * 512U;
             uint32_t c1Chunk = (112U * 1024U) / bytesPerC1;
             if (c1Chunk == 0U) {
@@ -1632,8 +1706,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                 const uint32_t curC1 = ((c1_32_tot - c1Start) < c1Chunk) ? (c1_32_tot - c1Start) : c1Chunk;
                 const uint32_t srcK1Cnt = curC1 * hkWk;
                 const uint64_t srcOff = gWGrpOff + (static_cast<uint64_t>(c1Start) * hkWk * n1G + absN1Start) * 512U;
+                if (validN1 < curN1) {
+                    callZero256B(kUbSrcOff, (srcK1Cnt * curN1 * 512U) / 256U);
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                }
                 CopyGmToUbPad<WgtT>(kUbSrcOff, gW + srcOff, static_cast<uint16_t>(srcK1Cnt),
-                                    curN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
+                                    validN1 * 512U, static_cast<uint64_t>(n1G) * 512U, curN1 * 512U);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -1693,8 +1772,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
                 }
             }
-            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
-            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID4);
         }
     };
 
@@ -1935,6 +2014,7 @@ __aicore__ inline void CT_RUNNER_NAME(
     CT_CONST uint32_t hwOut = hi * wi;
     CT_CONST uint32_t dHwIn = depth * hwIn;
     CT_CONST uint32_t dHwOut = depth * hwOut;
+    CT_CONST bool effHasBias = hasBias || kNeedOffsetComp;
     const uint32_t nBlk = (nBlkCfg < cinCoreAlign16) ? nBlkCfg : cinCoreAlign16;
     const uint32_t totalWorkRows = stackBatches ? (bCnt * ybTotal) : ybTotal;
 
@@ -1949,20 +2029,287 @@ __aicore__ inline void CT_RUNNER_NAME(
         return;
     }
 
+    uint32_t maxNegQwDev = 0U;
+    CT_IF (hasNegQw && !isLargeStride) {
+        for (uint32_t p = 0U; p < nPhases; ++p) {
+            if (phArr[p].sub_kh > 0U && phArr[p].sub_kw > 0U && phArr[p].qw_max < 0) {
+                const uint32_t ws = static_cast<uint32_t>(-phArr[p].qw_max);
+                if (ws > maxNegQwDev) {
+                    maxNegQwDev = ws;
+                }
+            }
+        }
+    }
+
+    // Asymmetric A8W8 (offset_x != 0) initialization & per-phase stride-hole bias compensation helpers.
+    // On phase p, stride-inserted holes equal offset_x in full-kernel Conv3D, so phase p misses:
+    //   delta_p[c] = offset_x * (S_all[c] - S_p[c]), and empty phases miss offset_x * S_all[c].
+    if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
+        CT_IF (kNeedOffsetComp) {
+            const uint32_t oxByte = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(offsetX)));
+            const int32_t oxPack = static_cast<int32_t>(oxByte * 0x01010101U);
+            VF_CALL<VfFillI32>(reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmpSmOff), oxPack, 4U);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            CopyUbToL1(kL1OxScratch, kUbTmpSmOff, 1024U);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+    auto computeOxSumFromL1W = [&](uint32_t l1WOff, uint32_t nTaps, uint32_t bStart16,
+                                   uint32_t bRowStride16, uint32_t nTotalPad, uint32_t ubDstOff) __aicore__ {
+        if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
+            const uint32_t kTotal = coutAlign * nTaps;
+            LocalTensor<ActT> l1OxT(TPosition::A1, kL1OxScratch, 1048576U);
+            LocalTensor<WgtT> l1WT(TPosition::B1, l1WOff, 1048576U);
+            LocalTensor<ActT> l0AT(TPosition::A2, 0U, 65536U);
+            LocalTensor<WgtT> l0BT(TPosition::B2, 0U, 65536U);
+            for (uint32_t nc = 0U; nc < nTotalPad; nc += 64U) {
+                const uint32_t curNC = ((nTotalPad - nc) < 64U) ? (nTotalPad - nc) : 64U;
+                const uint32_t curN1 = curNC / 16U;
+                for (uint32_t kOff = 0U; kOff < kTotal; kOff += 64U) {
+                    const uint32_t curK = ((kTotal - kOff) < 64U) ? (kTotal - kOff) : 64U;
+                    LoadData(l0AT, l1OxT, LoadData2DParamsV2(
+                        0, 0, 1, static_cast<uint16_t>(curK / 32U), 1, 1, false, 0));
+                    LoadData(l0BT, l1WT, LoadData2DParamsV2(
+                        static_cast<uint16_t>(bStart16 + nc / 16U), static_cast<uint16_t>(kOff / 32U),
+                        static_cast<uint16_t>(curN1), static_cast<uint16_t>(curK / 32U),
+                        static_cast<uint16_t>(bRowStride16), static_cast<uint16_t>(curN1), false, 0));
+                    SetFlag<HardEvent::MTE1_M>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
+                    RunMmad(0U, 0U, 0U, 0U, 16U, static_cast<uint16_t>(curK), static_cast<uint16_t>(curNC),
+                            0U, false, (kOff == 0U), 0U);
+                    SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
+                    WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+                }
+                SetFlag<HardEvent::M_FIX>(EVENT_ID0);
+                WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+                FixpipeL0cToUbI32(
+                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmpSmOff), 0U,
+                    static_cast<uint16_t>(curNC), 16U, static_cast<uint16_t>(curNC), 16U);
+                SetFlag<HardEvent::FIX_V>(EVENT_ID0);
+                WaitFlag<HardEvent::FIX_V>(EVENT_ID0);
+                VF_CALL<VfCopy256B>(
+                    reinterpret_cast<__ubuf__ half*>(ub0 + ubDstOff + nc * 4U),
+                    reinterpret_cast<__ubuf__ half*>(ub0 + kUbTmpSmOff),
+                    1U);
+                PipeBarrier<PIPE_ALL>();
+            }
+        } else {
+            (void)l1WOff; (void)nTaps; (void)bStart16; (void)bRowStride16; (void)nTotalPad; (void)ubDstOff;
+        }
+    };
+
+    auto loadPhaseOffsetBiasToBt0 = [&](uint32_t pWOff, uint32_t nTaps, uint32_t bStart16,
+                                        uint32_t bRowStride16, uint32_t cLocal, uint32_t curNPad) __aicore__ {
+        if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
+            const uint32_t nVecs = (curNPad * 4U + 255U) / 256U;
+            CopyL1ToUb(kUbTmp2Off, kL1BiasOff + cLocal * 4U, curNPad * 4U);
+            PipeBarrier<PIPE_ALL>();
+            computeOxSumFromL1W(pWOff, nTaps, bStart16, bRowStride16, curNPad, kUbTmp2Off + 1024U);
+            VF_CALL<VfSubI32>(
+                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmp2Off),
+                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmp2Off),
+                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbTmp2Off + 1024U),
+                nVecs);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            CopyUbToL1(kL1BiasTmp, kUbTmp2Off, curNPad * 4U);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            CopyL1ToBT<int32_t>(0U, kL1BiasTmp, curNPad, 0U);
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            (void)pWOff; (void)nTaps; (void)bStart16; (void)bRowStride16; (void)cLocal; (void)curNPad;
+        }
+    };
+
     for (uint32_t gi = gStart; gi < gStart + gCnt; ++gi) {
         const uint32_t curCinCore = getGroupCinCore(gi);
         const uint32_t gCoutReal = getGroupCoutReal(gi);
         if (curCinCore == 0U || gCoutReal == 0U) {
             continue;
         }
-        const uint32_t curCinAlign16 = AlignUp16(curCinCore);
+        const uint32_t curCinAlign16 = kOutIsNdhwc ? AlignUp16(curCinCore) : AlignUpUbFix(curCinCore);
         const uint32_t nTiles = phasePackAllN ? 1U : ((curCinAlign16 + nBlk - 1U) / nBlk);
+        const bool btPerPhaseBias =
+            kNeedOffsetComp && !phasePackAllN && !isLargeStride && !perPhaseW && weightInL1 &&
+            (hi >= sH) && (wi >= sW) && (nPhases * curCinAlign16 <= 1024U);
+
         loadGroupBiasScale(gi, curCinCore);
-        CT_IF (hasEmptyPhase && !phasePackAllN) {
-            computeEmptyPhaseConst(curCinCore);
-        }
-        CT_IF (weightInL1 && !perPhaseW) {
-            loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+
+        CT_IF (!kNeedOffsetComp) {
+            CT_IF (hasEmptyPhase && !phasePackAllN) {
+                computeEmptyPhaseConst(curCinCore, hasBias);
+            }
+            CT_IF (weightInL1 && !perPhaseW) {
+                loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+            }
+        } else {
+            if constexpr (std::is_same<ActT, int8_t>::value && std::is_same<WgtT, int8_t>::value) {
+                CT_IF (phasePackAllN) {
+                    const uint32_t packedN = nPhases * curCinCore;
+                    const uint32_t packedNPad = AlignUpUbFix(packedN);
+                    const uint32_t wTaps = (engineId == CONV52_ENGINE_D_POLYPHASE) ? (bboxKh * bboxKw) : 1U;
+                    loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                    callZero256B(512U, 1U);
+                    PipeBarrier<PIPE_ALL>();
+                    CT_IF (hasBias) {
+                        const uint64_t gChOff = static_cast<uint64_t>(gi) * cinG + cStart;
+                        CopyGmToUbPad<int32_t>(512U, reinterpret_cast<__gm__ int32_t*>(gBias) + gChOff, 1,
+                                               curCinCore * 4U, curCinCore * 4U, AlignUp32(curCinCore * 4U));
+                    }
+                    PipeBarrier<PIPE_ALL>();
+                    computeOxSumFromL1W(l1WBase, wTaps, 0U, packedNPad / 16U, packedNPad, 0U);
+                    callZero256B(1024U, 2U);
+                    PipeBarrier<PIPE_V>();
+                    VF_CALL<VfPhasePackOffsetBiasI32>(
+                        reinterpret_cast<__ubuf__ int32_t*>(ub0 + 1024U),
+                        reinterpret_cast<__ubuf__ int32_t*>(ub0 + 512U),
+                        reinterpret_cast<__ubuf__ int32_t*>(ub0),
+                        curCinCore, nPhases);
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    CopyUbToL1(kL1BiasOff, 1024U, AlignUp64(packedNPad * 4U));
+                    SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+                    CopyL1ToBT<int32_t>(0U, kL1BiasOff, packedNPad, 0U);
+                    PipeBarrier<PIPE_ALL>();
+                } else {
+                    const uint32_t biasVecs = (curCinAlign16 * 4U + 255U) / 256U;
+                    const uint32_t strideB = biasVecs * 256U;
+                    if (btPerPhaseBias) {
+                        loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                        // Keep all offset-comp buffers at >= 32 KiB so computeEmptyPhaseConst (writes [0..32 KiB)) never overlaps!
+                        constexpr uint32_t kUbOrigBiasOff = 32768U;    // 32 KiB (4 KiB)
+                        constexpr uint32_t kUbBiasPlusAllOff = 36864U; // 36 KiB (4 KiB)
+                        constexpr uint32_t kUbOxPhBaseOff = 40960U;    // 40 KiB (up to 16 * 4 KiB = 64 KiB)
+                        constexpr uint32_t kUbBiasPhTmpOff = 106496U;  // 104 KiB (4 KiB)
+                        callZero256B(kUbOrigBiasOff, biasVecs);
+                        callZero256B(kUbBiasPlusAllOff, biasVecs);
+                        PipeBarrier<PIPE_ALL>();
+                        CT_IF (hasBias) {
+                            CopyL1ToUb(kUbOrigBiasOff, kL1BiasOff, curCinAlign16 * 4U);
+                            PipeBarrier<PIPE_ALL>();
+                        }
+                        for (uint32_t p = 0U; p < nPhases; ++p) {
+                            const ConvT52PhaseDesc& pd = phArr[p];
+                            if (pd.sub_kh == 0U || pd.sub_kw == 0U) {
+                                continue;
+                            }
+                            const uint32_t nTaps = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                            computeOxSumFromL1W(l1WBase + pd.w_off_bytes, nTaps, 0U, curCinAlign16 / 16U,
+                                                curCinAlign16, kUbOxPhBaseOff + p * strideB);
+                            VF_CALL<VfAddI32>(
+                                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
+                                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
+                                reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbOxPhBaseOff + p * strideB),
+                                biasVecs);
+                            PipeBarrier<PIPE_V>();
+                        }
+                        // kUbBiasPlusAllOff = origBias + offsetX * S_all
+                        VF_CALL<VfAddI32>(
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbOrigBiasOff),
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
+                            biasVecs);
+                        PipeBarrier<PIPE_ALL>();
+                        CT_IF (hasEmptyPhase) {
+                            CopyUbToL1(kL1BiasOff, kUbBiasPlusAllOff, curCinAlign16 * 4U);
+                            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+                            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+                            CopyL1ToBT<int32_t>(0U, kL1BiasOff, curCinAlign16, 0U);
+                            PipeBarrier<PIPE_ALL>();
+                            computeEmptyPhaseConst(curCinCore, true);
+                        }
+                        // Compute bias_p = biasPlusAll - oxW_p for each phase and pack contiguously into kL1BiasOff -> BT
+                        for (uint32_t p = 0U; p < nPhases; ++p) {
+                            const ConvT52PhaseDesc& pd = phArr[p];
+                            if (pd.sub_kh > 0U && pd.sub_kw > 0U) {
+                                VF_CALL<VfSubI32>(
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPhTmpOff),
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbBiasPlusAllOff),
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + kUbOxPhBaseOff + p * strideB),
+                                    biasVecs);
+                                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                                CopyUbToL1(kL1BiasOff + p * curCinAlign16 * 4U, kUbBiasPhTmpOff, curCinAlign16 * 4U);
+                            } else {
+                                CopyUbToL1(kL1BiasOff + p * curCinAlign16 * 4U, kUbBiasPlusAllOff, curCinAlign16 * 4U);
+                            }
+                            PipeBarrier<PIPE_ALL>();
+                        }
+                        CopyL1ToBT<int32_t>(0U, kL1BiasOff, nPhases * curCinAlign16, 0U);
+                        PipeBarrier<PIPE_ALL>();
+                    } else {
+                        // General fallback: compute biasPlusAll = origBias + offsetX * S_all over all hk*wk taps
+                        // using free L1[0..512 KiB) BEFORE loading weights; keep biasPlusAll in kL1BiasOff.
+                        callZero256B(0U, biasVecs);
+                        callZero256B(4096U, biasVecs);
+                        PipeBarrier<PIPE_ALL>();
+                        CT_IF (hasBias) {
+                            CopyL1ToUb(0U, kL1BiasOff, curCinAlign16 * 4U);
+                            PipeBarrier<PIPE_ALL>();
+                        }
+                        const uint64_t gWGrpBase = static_cast<uint64_t>(gi) * coutG * hkWk * cinG + cStart;
+                        for (uint32_t nc = 0U; nc < curCinCore; nc += 64U) {
+                            const uint32_t curN = ((curCinCore - nc) < 64U) ? (curCinCore - nc) : 64U;
+                            const uint32_t curNPad = kOutIsNdhwc ? AlignUp16(curN) : AlignUpUbFix(curN);
+                            uint32_t tapsBatch = (512U * 1024U) / (coutAlign * curNPad);
+                            if (tapsBatch == 0U) {
+                                tapsBatch = 1U;
+                            }
+                            if (tapsBatch > hkWk) {
+                                tapsBatch = hkWk;
+                            }
+                            for (uint32_t t0 = 0U; t0 < hkWk; t0 += tapsBatch) {
+                                const uint32_t curTaps = ((hkWk - t0) < tapsBatch) ? (hkWk - t0) : tapsBatch;
+                                const uint32_t l1Bytes = (coutAlign / 32U) * curTaps * (curNPad / 16U) * 512U;
+                                if (curN < curNPad) {
+                                    zeroL1Bytes(0U, l1Bytes);
+                                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                                } else {
+                                    preZeroTrailingC1b(0U, curTaps, curNPad, gCoutReal);
+                                }
+                                for (uint32_t ti = 0U; ti < curTaps; ++ti) {
+                                    CopyDn2Nz<WgtT>(ti * curNPad * 32U,
+                                                    gW + gWGrpBase + nc + static_cast<uint64_t>(t0 + ti) * cinG,
+                                                    static_cast<uint16_t>(curN), gCoutReal,
+                                                    static_cast<uint64_t>(hkWk) * cinG,
+                                                    static_cast<uint16_t>(curTaps * curNPad));
+                                }
+                                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+                                WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID4);
+                                computeOxSumFromL1W(0U, curTaps, 0U, curNPad / 16U, curNPad, 8192U);
+                                VF_CALL<VfAddI32>(
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U + nc * 4U),
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U + nc * 4U),
+                                    reinterpret_cast<__ubuf__ int32_t*>(ub0 + 8192U),
+                                    1U);
+                                PipeBarrier<PIPE_ALL>();
+                            }
+                        }
+                        VF_CALL<VfAddI32>(
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U),
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0),
+                            reinterpret_cast<__ubuf__ int32_t*>(ub0 + 4096U),
+                            biasVecs);
+                        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        CopyUbToL1(kL1BiasOff, 4096U, curCinAlign16 * 4U);
+                        PipeBarrier<PIPE_ALL>();
+                        CT_IF (hasEmptyPhase) {
+                            CopyL1ToBT<int32_t>(0U, kL1BiasOff, curCinAlign16, 0U);
+                            PipeBarrier<PIPE_ALL>();
+                            computeEmptyPhaseConst(curCinCore, true);
+                        }
+                        CT_IF (weightInL1 && !perPhaseW) {
+                            loadMultiPhaseWeights(gi, 0U, curCinCore, curCinAlign16, gCoutReal);
+                        }
+                    }
+                }
+            }
         }
 
         const uint32_t outerBatches = stackBatches ? 1U : bCnt;
@@ -1994,8 +2341,8 @@ __aicore__ inline void CT_RUNNER_NAME(
 
                 if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
                     const uint32_t mReal = curRows * xbTotal;
-                    const uint32_t mPad16 = AlignUp16(mReal);
-                    const uint32_t mPadFix = AlignUp32(mReal);
+                    const uint32_t mPadFix = kOutIsNdhwc ? AlignUp16(mReal) : AlignUpUbFix(mReal);
+                    const uint32_t mPad16 = mPadFix;
                     preZeroTrailingC1a(aOff, mPad16, gCoutReal);
                     if (stackBatches) {
                         const uint32_t pixPerB = ho * wo;
@@ -2018,8 +2365,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     const uint32_t gmR1 = (rMax + 1 < static_cast<int32_t>(ho)) ? static_cast<uint32_t>(rMax + 1) : ho;
                     const uint32_t l1H = (gmR1 > gmR0) ? (gmR1 - gmR0) : 1U;
                     const uint32_t mReal = curRows * xbTotal;
-                    const uint32_t mPad16 = AlignUp16(mReal);
-                    const uint32_t mPadFix = AlignUp32(mReal);
+                    const uint32_t mPadFix = kOutIsNdhwc ? AlignUp16(mReal) : AlignUpUbFix(mReal);
+                    const uint32_t mPad16 = mPadFix;
                     preZeroTrailingC1a(aOff, l1H * wo, gCoutReal);
                     CopyDn2Nz<ActT>(aOff, gX + xGrpBase + static_cast<uint64_t>(gmR0) * wo,
                                     static_cast<uint16_t>(l1H * wo), gCoutReal,
@@ -2028,11 +2375,17 @@ __aicore__ inline void CT_RUNNER_NAME(
                 }
             };
 
-            const uint32_t maxMPad16 = AlignUp16(rowsMT * xbTotal);
-            const uint32_t maxUbM = AlignUpVec(AlignUp32(rowsMT * xbTotal));
-            const uint32_t maxDstChElems = (sW == 1U) ? maxUbM
-                                                      : (isLargeStride ? (((maxUbM + 127U) / 128U) * 128U * sW)
-                                                                       : ((sW == 3U) ? ((maxUbM / 128U) * 384U) : (sW * maxUbM)));
+            const uint32_t maxMPad16 = kOutIsNdhwc ? AlignUp16(rowsMT * xbTotal) : AlignUpUbFix(rowsMT * xbTotal);
+            const uint32_t maxUbM = AlignUpVec(maxMPad16);
+            uint32_t maxDstChElems = (sW == 1U) ? maxUbM
+                                                : (isLargeStride ? (((maxUbM + 127U) / 128U) * 128U * sW)
+                                                                 : ((sW == 3U) ? ((maxUbM / 128U) * 384U) : (sW * maxUbM)));
+            CT_IF (hasNegQw && !isLargeStride && !kOutIsNdhwc) {
+                const uint32_t maxTrimUbM = AlignUpVec(AlignUpUbFix(rowsMT * (xbTotal + maxNegQwDev)));
+                if (maxTrimUbM > maxDstChElems) {
+                    maxDstChElems = maxTrimUbM;
+                }
+            }
             const uint32_t genInChBytes = OddBank256(nBlk * maxUbM * sizeof(OutT));
             const uint32_t genUbInBytes = AlignUp256((isLargeStride ? 1U : sW) * genInChBytes);
             const uint32_t genOffIn = 0U;
@@ -2044,7 +2397,7 @@ __aicore__ inline void CT_RUNNER_NAME(
             const bool genDualPack = usePackH && (nTiles * nMTiles >= 2U) && (genOffPack0 + 2U * genPackSlotBytes <= 230U * 1024U);
             const uint32_t genOffPack1 = genDualPack ? (genOffPack0 + genPackSlotBytes) : genOffPack0;
             const bool genDblTmpNoPack = (!usePackH) && (!isLargeStride) && (sW > 1U) && (genOffTmpBase + 2U * genTmpSlotBytes <= 230U * 1024U);
-            const bool genDblL0C = (2U * nBlk * maxMPad16 * 4U <= 262144U);
+            const bool genDblL0C = (!(kNeedOffsetComp && !btPerPhaseBias)) && (2U * nBlk * maxMPad16 * 4U <= 262144U);
             const uint32_t genL0CStride32 = genDblL0C ? 32768U : 0U;
 
             uint32_t l0Toggle = 0U;
@@ -2104,7 +2457,8 @@ __aicore__ inline void CT_RUNNER_NAME(
                     SetFlag<HardEvent::MTE2_MTE1>(evN);
                 }
 
-                const bool curUseUF = useUnitFlag && (curA.mPad16 == curA.mPadFix);
+                // Disable unitFlag on ALL FIX_L0C_TO_UB paths (explicit M_FIX + DblL0C avoids Chip 52 FIX->UB UF hazards).
+                const bool curUseUF = false;
                 const uint32_t ubM = AlignUpVec(curA.mPadFix);
                 const uint32_t dstChElems = (sW == 1U) ? ubM
                                                        : (isLargeStride ? (((ubM + 127U) / 128U) * 128U * sW)
@@ -2128,6 +2482,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             loadMultiPhaseWeights(gi, cLocal, curNReal, curNPad16, gCoutReal);
                         }
                         CT_IF (isVecQuant) {
+                            PipeBarrier<PIPE_FIX>();
                             SetFpcScale(cLocal * 8U);
                         }
 
@@ -2172,23 +2527,33 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         PipeBarrier<PIPE_ALL>();
                                         loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, gCoutReal, pd);
                                     }
+                                    const uint32_t pIdx = rh * sW + rw;
                                     const uint32_t pWOff = perPhaseW ? l1WBase : (l1WBase + pd.w_off_bytes);
+                                    const uint32_t nTapsPh = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                                    uint32_t cLocalBias = cLocal;
+                                    CT_IF (kNeedOffsetComp) {
+                                        if (btPerPhaseBias) {
+                                            cLocalBias = pIdx * curCinAlign16 + cLocal;
+                                        } else {
+                                            drainL0(l0Toggle);
+                                            PipeBarrier<PIPE_ALL>();
+                                            loadPhaseOffsetBiasToBt0(pWOff, nTapsPh, bStart16, bRowStride16, cLocal, curNPad16);
+                                            cLocalBias = 0U;
+                                        }
+                                    }
                                     uint32_t srcRowStridePix = xbTotal;
                                     uint32_t xSkipPix = 0U;
                                     uint32_t curMPad16 = curA.mPad16;
 
                                     if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
                                         runGemmK(aOff, pWOff, curA.mPad16, curNPad16, bStart16, bRowStride16,
-                                                 cLocal, 0U, coutAlign, /*enUF=*/false, l0Toggle);
+                                                 cLocalBias, 0U, coutAlign, /*enUF=*/false, effHasBias, l0Toggle);
                                     } else {
                                         const uint32_t effFH = (pd.sub_kh - 1U) * pd.sub_dilh + 1U;
                                         const uint32_t effFW = (pd.sub_kw - 1U) * pd.sub_dilw + 1U;
                                         const int32_t hoMin = static_cast<int32_t>(curA.yb0) - static_cast<int32_t>(pd.qh_max);
                                         const uint32_t padU = (hoMin < curA.gmR0) ? static_cast<uint32_t>(curA.gmR0 - hoMin) : 0U;
                                         const uint32_t rowSkip = (hoMin > curA.gmR0) ? static_cast<uint32_t>(hoMin - curA.gmR0) : 0U;
-                                        const uint32_t availH = (curA.l1H > rowSkip) ? (curA.l1H - rowSkip) : 0U;
-                                        const uint32_t needH = curA.curRows + effFH - 1U;
-                                        const uint32_t padD = (needH > availH + padU) ? (needH - availH - padU) : 0U;
 
                                         if (pd.qw_max < 0) {
                                             const uint32_t wSkip = static_cast<uint32_t>(-pd.qw_max);
@@ -2196,22 +2561,24 @@ __aicore__ inline void CT_RUNNER_NAME(
                                             const uint32_t needW = outW + effFW - 1U;
                                             const uint32_t padR = (needW > wo) ? (needW - wo) : 0U;
                                             curMPad16 = AlignUp16(curA.curRows * outW);
+                                            const uint32_t padD = ComputeLoad3dPadD(curA.l1H, padU, effFH, outW, rowSkip * outW, curMPad16);
                                             srcRowStridePix = outW;
                                             xSkipPix = wSkip;
                                             runConv3DK(aOff, pWOff, curA.l1H, wo,
                                                        pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                        padU, padD, 0U, padR,
                                                        rowSkip * outW, curMPad16, curNPad16,
-                                                       bStart16, bRowStride16, cLocal, 0U, /*enUF=*/false, l0Toggle);
+                                                       bStart16, bRowStride16, cLocalBias, 0U, /*enUF=*/false, effHasBias, l0Toggle);
                                         } else {
                                             const uint32_t padLPh = static_cast<uint32_t>(pd.qw_max);
                                             const uint32_t needW = xbTotal + effFW - 1U;
                                             const uint32_t padR = (needW > wo + padLPh) ? (needW - wo - padLPh) : 0U;
+                                            const uint32_t padD = ComputeLoad3dPadD(curA.l1H, padU, effFH, xbTotal, rowSkip * xbTotal, curMPad16);
                                             runConv3DK(aOff, pWOff, curA.l1H, wo,
                                                        pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                        padU, padD, padLPh, padR,
                                                        rowSkip * xbTotal, curMPad16, curNPad16,
-                                                       bStart16, bRowStride16, cLocal, 0U, /*enUF=*/false, l0Toggle);
+                                                       bStart16, bRowStride16, cLocalBias, 0U, /*enUF=*/false, effHasBias, l0Toggle);
                                         }
                                     }
                                     SetFlag<HardEvent::M_FIX>(EVENT_ID2);
@@ -2240,30 +2607,29 @@ __aicore__ inline void CT_RUNNER_NAME(
                     // FASTPATH: Small-Cin Phase-Packed N-Fusion (NCDHW, 6-pipe overlap!)
                     // ========================================================
                     const uint32_t packedN = nPhases * curCinCore;
-                    const uint32_t packedN16 = AlignUp16(packedN);
+                    const uint32_t packedN16 = AlignUpUbFix(packedN);
                     const uint32_t inChBytes = curCinCore * ubM * sizeof(OutT);
-                    const uint32_t maxInChBytes = curCinCore * maxUbM * sizeof(OutT);
-                    const uint32_t offTmp = OddBank256(nPhases * maxInChBytes);
+                    const uint32_t offTmp = OddBank256(packedN16 * maxUbM * sizeof(OutT));
                     const uint32_t tmpSlotBytes = EvenBank256(curCinCore * maxDstChElems * sizeof(OutT));
 
                     if (mtIdx >= 1U) {
                         WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
                     }
                     if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
-                        runGemmK(aOff, l1WBase, curA.mPad16, packedN16, 0U, packedN16 / 16U, 0U, 0U, coutAlign, curUseUF, l0Toggle);
+                        runGemmK(aOff, l1WBase, curA.mPad16, packedN16, 0U, packedN16 / 16U, 0U, 0U, coutAlign,
+                                 curUseUF, effHasBias, l0Toggle);
                     } else {
                         const int32_t hoMin = static_cast<int32_t>(curA.yb0) - bboxQh;
                         const uint32_t padU = (hoMin < curA.gmR0) ? static_cast<uint32_t>(curA.gmR0 - hoMin) : 0U;
                         const uint32_t rowSkip = (hoMin > curA.gmR0) ? static_cast<uint32_t>(hoMin - curA.gmR0) : 0U;
-                        const uint32_t needH = curA.curRows + bboxKh - 1U;
-                        const uint32_t availH = curA.l1H - rowSkip;
-                        const uint32_t padD = (needH > availH + padU) ? (needH - availH - padU) : 0U;
+                        const uint32_t padD = ComputeLoad3dPadD(curA.l1H, padU, bboxKh, xbTotal, rowSkip * xbTotal, curA.mPad16);
                         const uint32_t padLBox = (bboxQw > 0) ? static_cast<uint32_t>(bboxQw) : 0U;
                         const uint32_t needW = xbTotal + bboxKw - 1U;
                         const uint32_t padRBox = (needW > wo + padLBox) ? (needW - wo - padLBox) : 0U;
                         runConv3DK(aOff, l1WBase, curA.l1H, wo, bboxKh, bboxKw, 1U, 1U,
                                    padU, padD, padLBox, padRBox,
-                                   rowSkip * xbTotal, curA.mPad16, packedN16, 0U, packedN16 / 16U, 0U, 0U, curUseUF, l0Toggle);
+                                   rowSkip * xbTotal, curA.mPad16, packedN16, 0U, packedN16 / 16U, 0U, 0U,
+                                   curUseUF, effHasBias, l0Toggle);
                     }
                     if (!curUseUF) {
                         SetFlag<HardEvent::M_FIX>(EVENT_ID2);
@@ -2273,11 +2639,12 @@ __aicore__ inline void CT_RUNNER_NAME(
                         WaitFlag<HardEvent::V_FIX>(EVENT_ID0);
                     }
                     CT_IF (isVecQuant) {
+                        PipeBarrier<PIPE_FIX>();
                         SetFpcScale(0U);
                     }
                     FixpipeL0cToUb(
                         reinterpret_cast<__ubuf__ OutT*>(ub0), 0U,
-                        static_cast<uint16_t>(packedN), static_cast<uint16_t>(curA.mPadFix),
+                        static_cast<uint16_t>(packedN16), static_cast<uint16_t>(curA.mPadFix),
                         static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                         curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
                     SetFlag<HardEvent::FIX_M>(EVENT_ID2);
@@ -2337,6 +2704,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                         const uint32_t pPackSrcSlot = (sW == 1U) ? inChBytes : tmpSlotBytes;
                         runPackH(reinterpret_cast<__ubuf__ IntlvT*>(ub0 + offPack),
                                  pPackSrc, pPackSrcSlot, curCinCore, curA.curRows, dstChElems, chPackElems, dropLast);
+                        PipeBarrier<PIPE_V>();
                         if (sW == 1U) {
                             SetFlag<HardEvent::V_FIX>(EVENT_ID0);
                         }
@@ -2356,7 +2724,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     for (uint32_t nt = 0U; nt < nTiles; ++nt) {
                         const uint32_t cLocal = nt * nBlk;
                         const uint32_t curNReal = ((curCinCore - cLocal) < nBlk) ? (curCinCore - cLocal) : nBlk;
-                        const uint32_t curNPad16 = AlignUp16(curNReal);
+                        const uint32_t curNPad16 = AlignUpUbFix(curNReal);
                         const uint32_t bStart16 = (weightInL1 && !perPhaseW) ? (cLocal / 16U) : 0U;
                         const uint32_t bRowStride16 = (weightInL1 && !perPhaseW) ? (curCinAlign16 / 16U) : (curNPad16 / 16U);
 
@@ -2374,6 +2742,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                         }
 
                         CT_IF (isVecQuant) {
+                            PipeBarrier<PIPE_FIX>();
                             SetFpcScale(cLocal * 8U);
                         }
 
@@ -2457,37 +2826,45 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         drainL0(l0Toggle);
                                         PipeBarrier<PIPE_ALL>();
                                         loadSinglePhaseWeight(gi, cLocal, curNReal, curNPad16, gCoutReal, pd);
+                                        const uint32_t nTapsLs = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                                        uint32_t cLocalBiasLs = cLocal;
+                                        CT_IF (kNeedOffsetComp) {
+                                            loadPhaseOffsetBiasToBt0(l1WBase, nTapsLs, 0U, curNPad16 / 16U, cLocal, curNPad16);
+                                            cLocalBiasLs = 0U;
+                                        }
                                         const uint32_t effFH = (pd.sub_kh - 1U) * pd.sub_dilh + 1U;
                                         const uint32_t effFW = (pd.sub_kw - 1U) * pd.sub_dilw + 1U;
                                         const int32_t hoMin = static_cast<int32_t>(curA.yb0) - static_cast<int32_t>(pd.qh_max);
                                         const uint32_t padU = (hoMin < curA.gmR0) ? static_cast<uint32_t>(curA.gmR0 - hoMin) : 0U;
                                         const uint32_t rowSkip = (hoMin > curA.gmR0) ? static_cast<uint32_t>(hoMin - curA.gmR0) : 0U;
-                                        const uint32_t availH = (curA.l1H > rowSkip) ? (curA.l1H - rowSkip) : 0U;
-                                        const uint32_t needH = curA.curRows + effFH - 1U;
-                                        const uint32_t padD = (needH > availH + padU) ? (needH - availH - padU) : 0U;
                                         if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
                                             runGemmK(aOff, l1WBase, curA.mPad16, curNPad16,
-                                                     0U, curNPad16 / 16U, cLocal, 0U, coutAlign, curUseUF, l0Toggle);
+                                                     0U, curNPad16 / 16U, cLocalBiasLs, 0U, coutAlign,
+                                                     curUseUF, effHasBias, l0Toggle);
                                         } else if (pd.qw_max < 0) {
                                             const uint32_t wSkip = static_cast<uint32_t>(-pd.qw_max);
                                             const uint32_t outW = xbTotal + wSkip;
                                             const uint32_t needW = outW + effFW - 1U;
                                             const uint32_t padR = (needW > wo) ? (needW - wo) : 0U;
+                                            const uint32_t padD = ComputeLoad3dPadD(
+                                                curA.l1H, padU, effFH, outW, rowSkip * outW + wSkip, curA.mPad16);
                                             // Host tiling clamps rows_per_mtile == 1 when isLargeStride && hasNegQw.
                                             runConv3DK(aOff, l1WBase, curA.l1H, wo,
                                                        pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                        padU, padD, 0U, padR,
                                                        rowSkip * outW + wSkip, curA.mPad16, curNPad16,
-                                                       0U, curNPad16 / 16U, cLocal, 0U, curUseUF, l0Toggle);
+                                                       0U, curNPad16 / 16U, cLocalBiasLs, 0U, curUseUF, effHasBias, l0Toggle);
                                         } else {
                                             const uint32_t padLPh = static_cast<uint32_t>(pd.qw_max);
                                             const uint32_t needW = xbTotal + effFW - 1U;
                                             const uint32_t padR = (needW > wo + padLPh) ? (needW - wo - padLPh) : 0U;
+                                            const uint32_t padD = ComputeLoad3dPadD(
+                                                curA.l1H, padU, effFH, xbTotal, rowSkip * xbTotal, curA.mPad16);
                                             runConv3DK(aOff, l1WBase, curA.l1H, wo,
                                                        pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                        padU, padD, padLPh, padR,
                                                        rowSkip * xbTotal, curA.mPad16, curNPad16,
-                                                       0U, curNPad16 / 16U, cLocal, 0U, curUseUF, l0Toggle);
+                                                       0U, curNPad16 / 16U, cLocalBiasLs, 0U, curUseUF, effHasBias, l0Toggle);
                                         }
                                         if (!curUseUF) {
                                             SetFlag<HardEvent::M_FIX>(EVENT_ID2);
@@ -2495,7 +2872,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         }
                                         FixpipeL0cToUb(
                                             reinterpret_cast<__ubuf__ OutT*>(ub0 + genOffIn), 0U,
-                                            static_cast<uint16_t>(curNReal), static_cast<uint16_t>(curA.mPadFix),
+                                            static_cast<uint16_t>(curNPad16), static_cast<uint16_t>(curA.mPadFix),
                                             static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                                             curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
                                         PipeBarrier<PIPE_ALL>();
@@ -2566,22 +2943,35 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     WaitFlag<HardEvent::FIX_M>(evC);
                                 }
                                 const uint32_t pWOff = perPhaseW ? l1WBase : (l1WBase + pd.w_off_bytes);
+                                const uint32_t nTapsPh = static_cast<uint32_t>(pd.sub_kh) * pd.sub_kw;
+                                uint32_t cLocalBias = cLocal;
+                                CT_IF (kNeedOffsetComp) {
+                                    if (btPerPhaseBias) {
+                                        cLocalBias = pIdx * curCinAlign16 + cLocal;
+                                    } else {
+                                        drainL0(l0Toggle);
+                                        PipeBarrier<PIPE_ALL>();
+                                        loadPhaseOffsetBiasToBt0(pWOff, nTapsPh, bStart16, bRowStride16, cLocal, curNPad16);
+                                        cLocalBias = 0U;
+                                    }
+                                }
 
                                 if (engineId == CONV52_ENGINE_C_SUBPIXEL || (pd.flags_p & 2U)) {
                                     if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
                                         runGemmK(aOff, pWOff, curA.mPad16, curNPad16, bStart16, bRowStride16,
-                                                 cLocal, cOff32, coutAlign, curUseUF, l0Toggle);
+                                                 cLocalBias, cOff32, coutAlign, curUseUF, effHasBias, l0Toggle);
                                     } else {
                                         const int32_t hoMin = static_cast<int32_t>(curA.yb0) - static_cast<int32_t>(pd.qh_max);
                                         const uint32_t padU = (hoMin < curA.gmR0) ? static_cast<uint32_t>(curA.gmR0 - hoMin) : 0U;
                                         const uint32_t rowSkip = (hoMin > curA.gmR0) ? static_cast<uint32_t>(hoMin - curA.gmR0) : 0U;
-                                        const uint32_t padD = (curA.curRows > (curA.l1H - rowSkip) + padU) ? (curA.curRows - (curA.l1H - rowSkip) - padU) : 0U;
+                                        const uint32_t padD = ComputeLoad3dPadD(
+                                            curA.l1H, padU, 1U, xbTotal, rowSkip * xbTotal, curA.mPad16);
                                         const uint32_t padLPh = (pd.qw_max > 0) ? static_cast<uint32_t>(pd.qw_max) : 0U;
                                         const uint32_t padRPh = (xbTotal > wo + padLPh) ? (xbTotal - wo - padLPh) : 0U;
                                         runConv3DK(aOff, pWOff, curA.l1H, wo, 1U, 1U, 1U, 1U,
                                                    padU, padD, padLPh, padRPh,
                                                    rowSkip * xbTotal, curA.mPad16, curNPad16,
-                                                   bStart16, bRowStride16, cLocal, cOff32, curUseUF, l0Toggle);
+                                                   bStart16, bRowStride16, cLocalBias, cOff32, curUseUF, effHasBias, l0Toggle);
                                     }
                                 } else {
                                     const uint32_t effFH = (pd.sub_kh - 1U) * pd.sub_dilh + 1U;
@@ -2589,9 +2979,6 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     const int32_t hoMin = static_cast<int32_t>(curA.yb0) - static_cast<int32_t>(pd.qh_max);
                                     const uint32_t padU = (hoMin < curA.gmR0) ? static_cast<uint32_t>(curA.gmR0 - hoMin) : 0U;
                                     const uint32_t rowSkip = (hoMin > curA.gmR0) ? static_cast<uint32_t>(hoMin - curA.gmR0) : 0U;
-                                    const uint32_t availH = (curA.l1H > rowSkip) ? (curA.l1H - rowSkip) : 0U;
-                                    const uint32_t needH = curA.curRows + effFH - 1U;
-                                    const uint32_t padD = (needH > availH + padU) ? (needH - availH - padU) : 0U;
                                     CT_IF (hasNegQw) {
                                         if (pd.qw_max < 0) {
                                             const uint32_t wSkip = static_cast<uint32_t>(-pd.qw_max);
@@ -2599,31 +2986,35 @@ __aicore__ inline void CT_RUNNER_NAME(
                                             const uint32_t needW = outW + effFW - 1U;
                                             const uint32_t padR = (needW > wo) ? (needW - wo) : 0U;
                                             if (curA.curRows == 1U) {
+                                                const uint32_t padD = ComputeLoad3dPadD(
+                                                    curA.l1H, padU, effFH, outW, rowSkip * outW + wSkip, curA.mPad16);
                                                 runConv3DK(aOff, pWOff, curA.l1H, wo,
                                                            pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                            padU, padD, 0U, padR,
                                                            rowSkip * outW + wSkip, curA.mPad16, curNPad16,
-                                                           bStart16, bRowStride16, cLocal, cOff32, curUseUF, l0Toggle);
+                                                           bStart16, bRowStride16, cLocalBias, cOff32, curUseUF, effHasBias, l0Toggle);
                                                 if (!curUseUF) {
                                                     SetFlag<HardEvent::M_FIX>(evC);
                                                     WaitFlag<HardEvent::M_FIX>(evC);
                                                 }
                                                 FixpipeL0cToUb(
                                                     ubPhaseDst, cOff32,
-                                                    static_cast<uint16_t>(curNReal), static_cast<uint16_t>(curA.mPadFix),
+                                                    static_cast<uint16_t>(curNPad16), static_cast<uint16_t>(curA.mPadFix),
                                                     static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                                                     curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
                                             } else {
                                                 const uint32_t mRealP = curA.curRows * outW;
-                                                const uint32_t mPad16P = AlignUp16(mRealP);
-                                                const uint32_t mPadFixP = AlignUp32(mRealP);
+                                                const uint32_t mPadFixP = AlignUpUbFix(mRealP);
+                                                const uint32_t mPad16P = mPadFixP;
                                                 const uint32_t ubMP = AlignUpVec(mPadFixP);
-                                                const bool curUseUFP = useUnitFlag && (mPad16P == mPadFixP);
+                                                const bool curUseUFP = false;
+                                                const uint32_t padD = ComputeLoad3dPadD(
+                                                    curA.l1H, padU, effFH, outW, rowSkip * outW, mPad16P);
                                                 runConv3DK(aOff, pWOff, curA.l1H, wo,
                                                            pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                            padU, padD, 0U, padR,
                                                            rowSkip * outW, mPad16P, curNPad16,
-                                                           bStart16, bRowStride16, cLocal, cOff32, curUseUFP, l0Toggle);
+                                                           bStart16, bRowStride16, cLocalBias, cOff32, curUseUFP, effHasBias, l0Toggle);
                                                 if (!curUseUFP) {
                                                     SetFlag<HardEvent::M_FIX>(evC);
                                                     WaitFlag<HardEvent::M_FIX>(evC);
@@ -2631,7 +3022,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                                 const uint32_t trimTmpOff = genOffTmpBase + rh * genTmpSlotBytes;
                                                 FixpipeL0cToUb(
                                                     reinterpret_cast<__ubuf__ OutT*>(ub0 + trimTmpOff), cOff32,
-                                                    static_cast<uint16_t>(curNReal), static_cast<uint16_t>(mPadFixP),
+                                                    static_cast<uint16_t>(curNPad16), static_cast<uint16_t>(mPadFixP),
                                                     static_cast<uint16_t>(ubMP), static_cast<uint16_t>(mPad16P),
                                                     curUseUFP, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
                                                 SetFlag<HardEvent::FIX_V>(EVENT_ID1);
@@ -2665,11 +3056,13 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     const uint32_t padLPh = (pd.qw_max > 0) ? static_cast<uint32_t>(pd.qw_max) : 0U;
                                     const uint32_t needW = xbTotal + effFW - 1U;
                                     const uint32_t padRPh = (needW > wo + padLPh) ? (needW - wo - padLPh) : 0U;
+                                    const uint32_t padD = ComputeLoad3dPadD(
+                                        curA.l1H, padU, effFH, xbTotal, rowSkip * xbTotal, curA.mPad16);
                                     runConv3DK(aOff, pWOff, curA.l1H, wo,
                                                pd.sub_kh, pd.sub_kw, pd.sub_dilh, pd.sub_dilw,
                                                padU, padD, padLPh, padRPh,
                                                rowSkip * xbTotal, curA.mPad16, curNPad16,
-                                               bStart16, bRowStride16, cLocal, cOff32, curUseUF, l0Toggle);
+                                               bStart16, bRowStride16, cLocalBias, cOff32, curUseUF, effHasBias, l0Toggle);
                                 }
 
                                 if (!curUseUF) {
@@ -2678,7 +3071,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 }
                                 FixpipeL0cToUb(
                                     ubPhaseDst, cOff32,
-                                    static_cast<uint16_t>(curNReal), static_cast<uint16_t>(curA.mPadFix),
+                                    static_cast<uint16_t>(curNPad16), static_cast<uint16_t>(curA.mPadFix),
                                     static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                                     curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
                                 SetFlag<HardEvent::FIX_M>(evC);
@@ -2701,6 +3094,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     }
                                     runHorizIntlv(reinterpret_cast<__ubuf__ IntlvT*>(ub0 + curTmpOff),
                                                   ub0 + genOffIn, genInChBytes, curNReal, ubM, curA.mReal, dstChElems);
+                                    PipeBarrier<PIPE_V>();
                                     SetFlag<HardEvent::V_FIX>(EVENT_ID0);
                                     ++vInToggle;
                                     SetFlag<HardEvent::V_MTE3>(evM3);
@@ -2737,6 +3131,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 } else {
                                     runHorizIntlv(pTmpDst, ub0 + genOffIn, genInChBytes, curNReal, ubM, curA.mReal, dstChElems);
                                 }
+                                PipeBarrier<PIPE_V>();
                                 SetFlag<HardEvent::V_FIX>(EVENT_ID0);
                                 ++vInToggle;
                             }
@@ -2763,6 +3158,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             runPackH(reinterpret_cast<__ubuf__ IntlvT*>(ub0 + curPackOff),
                                      ub0 + genOffTmpBase, genTmpSlotBytes,
                                      curNReal, curA.curRows, dstChElems, chPackElems, dropLast);
+                            PipeBarrier<PIPE_V>();
                             CT_IF (hasNegQw) {
                                 SetFlag<HardEvent::V_FIX>(EVENT_ID1);
                                 WaitFlag<HardEvent::V_FIX>(EVENT_ID1);

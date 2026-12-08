@@ -85,28 +85,42 @@ __simd_vf__ inline void VfFillPerChannel(
     }
 }
 
-// 1-stage hardware 2-way interleaved store for sW = 2:
-// Interleaves src0[c, 0..ubM) and src1[c, 0..ubM) -> dst[c, 0..2*ubM) via single StoreDist::DIST_INTLV!
+// 1-stage horizontal 2-way interleave for sW = 2:
+// Interleaves src0[c, 0..ubM) and src1[c, 0..ubM) -> dst[c, 0..2*ubM).
+// FP16 uses hardware StoreDist::DIST_INTLV_B16; INT8 uses silicon-proven Reg::Interleave<uint8_t> + 2x DIST_NORM_B8.
 template <typename IntlvT, bool kOutIsHalf>
 __simd_vf__ inline void VfIntlv2(
     __ubuf__ IntlvT* dst, __ubuf__ IntlvT* src0, __ubuf__ IntlvT* src1,
     const uint32_t nCh, const uint32_t vecsPerCh)
 {
     constexpr uint32_t kVE = 256U / sizeof(IntlvT);
-    constexpr Reg::StoreDist kIntlvDist = kOutIsHalf ? Reg::StoreDist::DIST_INTLV_B16 : Reg::StoreDist::DIST_INTLV_B8;
     const uint16_t totalVecs16 = static_cast<uint16_t>(nCh * vecsPerCh);
     Reg::MaskReg pm = Reg::CreateMask<IntlvT, Reg::MaskPattern::ALL>();
     Reg::RegTensor<IntlvT> va, vb;
-    for (uint16_t i = 0; i < totalVecs16; ++i) {
-        const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
-        const uint32_t dOff = static_cast<uint32_t>(i) * (2U * kVE);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(va, src0 + sOff);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(vb, src1 + sOff);
-        Reg::StoreAlign<IntlvT, kIntlvDist>(dst + dOff, va, vb, pm);
+    if constexpr (kOutIsHalf) {
+        for (uint16_t i = 0; i < totalVecs16; ++i) {
+            const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
+            const uint32_t dOff = static_cast<uint32_t>(i) * (2U * kVE);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(va, src0 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(vb, src1 + sOff);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_INTLV_B16>(dst + dOff, va, vb, pm);
+        }
+    } else {
+        Reg::RegTensor<IntlvT> lo, hi;
+        for (uint16_t i = 0; i < totalVecs16; ++i) {
+            const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
+            const uint32_t dOff = static_cast<uint32_t>(i) * (2U * kVE);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(va, src0 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(vb, src1 + sOff);
+            Reg::Interleave<IntlvT>(lo, hi, va, vb);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff, lo, pm);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff + kVE, hi, pm);
+        }
     }
 }
 
-// 2-stage interleave for sW = 4 using 2x Reg::Interleave + 2x hardware DIST_INTLV dual-store!
+// 2-stage interleave for sW = 4:
+// FP16 uses 2x Reg::Interleave + 2x StoreDist::DIST_INTLV_B16; INT8 uses 4x Reg::Interleave + 4x DIST_NORM_B8.
 template <typename IntlvT, bool kOutIsHalf>
 __simd_vf__ inline void VfIntlv4(
     __ubuf__ IntlvT* dst, __ubuf__ IntlvT* s0, __ubuf__ IntlvT* s1,
@@ -114,21 +128,40 @@ __simd_vf__ inline void VfIntlv4(
     const uint32_t nCh, const uint32_t vecsPerCh)
 {
     constexpr uint32_t kVE = 256U / sizeof(IntlvT);
-    constexpr Reg::StoreDist kIntlvDist = kOutIsHalf ? Reg::StoreDist::DIST_INTLV_B16 : Reg::StoreDist::DIST_INTLV_B8;
     const uint16_t totalVecs16 = static_cast<uint16_t>(nCh * vecsPerCh);
     Reg::MaskReg pm = Reg::CreateMask<IntlvT, Reg::MaskPattern::ALL>();
     Reg::RegTensor<IntlvT> p0, p1, p2, p3, e0, e1, o0, o1;
-    for (uint16_t i = 0; i < totalVecs16; ++i) {
-        const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
-        const uint32_t dOff = static_cast<uint32_t>(i) * (4U * kVE);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p0, s0 + sOff);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p1, s1 + sOff);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p2, s2 + sOff);
-        Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p3, s3 + sOff);
-        Reg::Interleave<IntlvT>(e0, e1, p0, p2);
-        Reg::Interleave<IntlvT>(o0, o1, p1, p3);
-        Reg::StoreAlign<IntlvT, kIntlvDist>(dst + dOff, e0, o0, pm);
-        Reg::StoreAlign<IntlvT, kIntlvDist>(dst + dOff + 2U * kVE, e1, o1, pm);
+    if constexpr (kOutIsHalf) {
+        for (uint16_t i = 0; i < totalVecs16; ++i) {
+            const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
+            const uint32_t dOff = static_cast<uint32_t>(i) * (4U * kVE);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p0, s0 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p1, s1 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p2, s2 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p3, s3 + sOff);
+            Reg::Interleave<IntlvT>(e0, e1, p0, p2);
+            Reg::Interleave<IntlvT>(o0, o1, p1, p3);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_INTLV_B16>(dst + dOff, e0, o0, pm);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_INTLV_B16>(dst + dOff + 2U * kVE, e1, o1, pm);
+        }
+    } else {
+        Reg::RegTensor<IntlvT> r0, r1, r2, r3;
+        for (uint16_t i = 0; i < totalVecs16; ++i) {
+            const uint32_t sOff = static_cast<uint32_t>(i) * kVE;
+            const uint32_t dOff = static_cast<uint32_t>(i) * (4U * kVE);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p0, s0 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p1, s1 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p2, s2 + sOff);
+            Reg::LoadAlign<IntlvT, Reg::LoadDist::DIST_NORM>(p3, s3 + sOff);
+            Reg::Interleave<IntlvT>(e0, e1, p0, p2);
+            Reg::Interleave<IntlvT>(o0, o1, p1, p3);
+            Reg::Interleave<IntlvT>(r0, r1, e0, o0);
+            Reg::Interleave<IntlvT>(r2, r3, e1, o1);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff, r0, pm);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff + kVE, r1, pm);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff + 2U * kVE, r2, pm);
+            Reg::StoreAlign<IntlvT, Reg::StoreDist::DIST_NORM_B8>(dst + dOff + 3U * kVE, r3, pm);
+        }
     }
 }
 
@@ -1162,6 +1195,92 @@ __simd_vf__ inline void VfScatterPhase(
             }
         }
     }
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+}
+
+// ============================================================================
+// Compact INT32/BYTE Helpers for Asymmetric A8W8 (offset_x != 0) Compensation
+// ============================================================================
+// Fill numVecs * 256B with a packed 4-byte pattern (e.g. uint8_t(offsetX) * 0x01010101U)
+__simd_vf__ inline void VfFillI32(__ubuf__ int32_t* dst, const int32_t val, const uint32_t numVecs)
+{
+    const uint16_t nVec16 = static_cast<uint16_t>(numVecs);
+    Reg::MaskReg pm = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<int32_t> v;
+    Reg::Duplicate(v, val, pm);
+    for (uint16_t i = 0; i < nVec16; ++i) {
+        Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(dst + static_cast<uint32_t>(i) * 64U, v, pm);
+    }
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+}
+
+// Elementwise INT32 add: dst[i] = a[i] + b[i] (numVecs * 64 int32 elements)
+__simd_vf__ inline void VfAddI32(
+    __ubuf__ int32_t* dst, __ubuf__ int32_t* a, __ubuf__ int32_t* b, const uint32_t numVecs)
+{
+    const uint16_t nVec16 = static_cast<uint16_t>(numVecs);
+    Reg::MaskReg pm = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<int32_t> va, vb, vc;
+    for (uint16_t i = 0; i < nVec16; ++i) {
+        const uint32_t off = static_cast<uint32_t>(i) * 64U;
+        Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(va, a + off);
+        Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vb, b + off);
+        Reg::Add<int32_t>(vc, va, vb, pm);
+        Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(dst + off, vc, pm);
+    }
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+}
+
+// Elementwise INT32 sub: dst[i] = a[i] - b[i] (numVecs * 64 int32 elements)
+__simd_vf__ inline void VfSubI32(
+    __ubuf__ int32_t* dst, __ubuf__ int32_t* a, __ubuf__ int32_t* b, const uint32_t numVecs)
+{
+    const uint16_t nVec16 = static_cast<uint16_t>(numVecs);
+    Reg::MaskReg pm = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<int32_t> va, vb, vc;
+    for (uint16_t i = 0; i < nVec16; ++i) {
+        const uint32_t off = static_cast<uint32_t>(i) * 64U;
+        Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(va, a + off);
+        Reg::LoadAlign<int32_t, Reg::LoadDist::DIST_NORM>(vb, b + off);
+        Reg::Sub<int32_t>(vc, va, vb, pm);
+        Reg::StoreAlign<int32_t, Reg::StoreDist::DIST_NORM_B32>(dst + off, vc, pm);
+    }
+    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+}
+
+// Phase-packed N-fusion asymmetric offset_x bias compensation (pure Vector, elemsPerPhase <= 16, nPhases <= 16):
+// Given packedOx[p * elems + c] and origBias[0..elems), computes:
+//   dstPacked[p * elems + c] = origBias[c] + sum_q packedOx[q * elems + c] - packedOx[p * elems + c]
+__simd_vf__ inline void VfPhasePackOffsetBiasI32(
+    __ubuf__ int32_t* dstPacked, __ubuf__ int32_t* origBias, __ubuf__ int32_t* packedOx,
+    const uint32_t elemsPerPhase, const uint32_t nPhases)
+{
+    const uint16_t nPh16 = static_cast<uint16_t>(nPhases);
+    Reg::MaskReg pm = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<int32_t> vSum, vCur, vOut;
+    Reg::UnalignRegForLoad ul;
+    Reg::UnalignRegForStore us;
+
+    __ubuf__ int32_t* pBias = origBias;
+    Reg::LoadUnAlignPre(ul, pBias);
+    Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vSum, ul, pBias, elemsPerPhase);
+
+    __ubuf__ int32_t* pScan = packedOx;
+    Reg::LoadUnAlignPre(ul, pScan);
+    for (uint16_t p = 0; p < nPh16; ++p) {
+        Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vCur, ul, pScan, elemsPerPhase);
+        Reg::Add<int32_t>(vSum, vSum, vCur, pm);
+    }
+
+    __ubuf__ int32_t* pSub = packedOx;
+    __ubuf__ int32_t* pDst = dstPacked;
+    Reg::LoadUnAlignPre(ul, pSub);
+    for (uint16_t p = 0; p < nPh16; ++p) {
+        Reg::LoadUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(vCur, ul, pSub, elemsPerPhase);
+        Reg::Sub<int32_t>(vOut, vSum, vCur, pm);
+        Reg::StoreUnAlign<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pDst, vOut, us, elemsPerPhase);
+    }
+    Reg::StoreUnAlignPost<int32_t, Reg::PostLiteral::POST_MODE_UPDATE>(pDst, us, 0);
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
 }
 

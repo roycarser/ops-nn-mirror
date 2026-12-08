@@ -49,7 +49,7 @@ constexpr size_t kFixedShiftValAttrIdx = 10;
 constexpr uint8_t kDefaultFixedShiftA16W16 = 42U;
 constexpr uint8_t kDefaultFixedShiftA16W8 = 13U;
 
-constexpr uint32_t kL1UsableBytes = 1016U * 1024U; // Top 8 KiB reserved for bias/scale/zero scratch
+constexpr uint32_t kL1UsableBytes = 1008U * 1024U; // Top 16 KiB reserved for bias/scale/zero/offsetX scratch
 constexpr uint32_t kL1HalfBytes = 512U * 1024U;
 constexpr uint32_t kUbBudgetBytes = 228U * 1024U;  // Strictly below 232 KiB scratch / 248 KiB framework cap
 constexpr uint32_t kL0AbSlotBytes = 32U * 1024U;   // 2-slot DB inside 64 KiB L0A/L0B
@@ -306,14 +306,21 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
         engineId = ENGINE_D_POLYPHASE;
     }
 
+    // Chip 52 FIX_L0C_TO_UB (NZ2DN/NZ2ND) strictly requires nSize*sizeof(DstT)%32==0 and mSize*sizeof(DstT)%32==0.
+    // For UB-routed Engines C/D with INT8 output, align M, N, and N-core splits to 32 elements (16 for FP16).
+    const uint32_t ubFixAlign =
+        (!in.isOutNdhwc && (engineId == ENGINE_C_SUBPIXEL || engineId == ENGINE_D_POLYPHASE) && yB == 1U) ? 32U : 16U;
+    const uint32_t nUnitsG = CeilDivU32(effCinG, ubFixAlign);
+
     // 2. Small-Cin Phase-Packed N-Fusion eligibility (NCDHW fastpath only, sH*sW <= 16)
     bool phasePackAllN = false;
     uint32_t bboxKh = 1U;
     uint32_t bboxKw = 1U;
     int32_t bboxQh = 0;
     int32_t bboxQw = 0;
+    const uint32_t pkNFixCand = AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign);
     if (!in.isOutNdhwc && !largeStride && !hasGroupTail && !hasEmpty &&
-        effCinG <= 16U && (in.sh * in.sw * effCinG) <= 64U) {
+        effCinG <= 16U && pkNFixCand <= 64U) {
         if (engineId == ENGINE_C_SUBPIXEL) {
             if (!isFilterFz || (16U % effCinG == 0U)) {
                 phasePackAllN = true;
@@ -321,13 +328,12 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
         } else if (engineId == ENGINE_D_POLYPHASE && allUnitSubDil && activeCount > 0U) {
             const uint32_t bkh = static_cast<uint32_t>(maxHOff - minHOff + 1);
             const uint32_t bkw = static_cast<uint32_t>(maxWOff - minWOff + 1);
-            const uint32_t pkN16Try = AlignUpU32(in.sh * in.sw * effCinG, 16U);
             const double macLimit = (xB == 2U && wB == 2U) ? 1.15 : 1.40;
             const bool ubRepackOk = (!isFilterFz) || (
                 (static_cast<uint64_t>(coutAlign / 32U) * in.hk * in.wk * n1G * 512ULL <= 112ULL * 1024ULL) &&
-                (static_cast<uint64_t>(coutAlign / 32U) * bkh * bkw * (pkN16Try / 16U) * 512ULL <= 112ULL * 1024ULL));
+                (static_cast<uint64_t>(coutAlign / 32U) * bkh * bkw * (pkNFixCand / 16U) * 512ULL <= 112ULL * 1024ULL));
             if ((-minWOff) >= 0 && ubRepackOk && (bkh * bkw < sumActiveTaps) &&
-                (static_cast<double>(bkh * bkw * pkN16Try) <= static_cast<double>(sumActiveTaps * 16U) * macLimit)) {
+                (static_cast<double>(bkh * bkw * pkNFixCand) <= static_cast<double>(sumActiveTaps * ubFixAlign) * macLimit)) {
                 phasePackAllN = true;
                 bboxKh = bkh;
                 bboxKw = bkw;
@@ -373,7 +379,7 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     uint32_t bestBDim = 1U;
     uint32_t bestMDim = 1U;
     uint32_t bestNDim = 1U;
-    const uint32_t maxNDim = phasePackAllN ? 1U : std::min(maxCores, n1G);
+    const uint32_t maxNDim = phasePackAllN ? 1U : std::min(maxCores, nUnitsG);
 
     for (uint32_t gDim = 1U; gDim <= std::min(maxCores, effGroups); ++gDim) {
         if (maxCores % gDim != 0U || effGroups % gDim != 0U) {
@@ -398,16 +404,18 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                     continue;
                 }
 
-                const uint32_t n1CoreMax = CeilDivU32(n1G, nDim);
+                const uint32_t nUnitCoreMax = CeilDivU32(nUnitsG, nDim);
+                const uint32_t cinCoreAlignCand = nUnitCoreMax * ubFixAlign;
+                const uint32_t n1CoreMax = cinCoreAlignCand / 16U;
                 const uint32_t bCoreMax = CeilDivU32(bdTotal, bDim);
                 const uint32_t mCoreMax = CeilDivU32(mUnitsTotal, mDim);
                 const uint32_t gCoreMax = effGroups / gDim;
 
                 uint64_t wCoreB = 0ULL;
                 if (phasePackAllN) {
-                    const uint32_t pkN16 = AlignUpU32(in.sh * in.sw * effCinG, 16U);
+                    const uint32_t pkNFix = AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign);
                     const uint32_t wTaps = (engineId == ENGINE_D_POLYPHASE) ? (bboxKh * bboxKw) : 1U;
-                    wCoreB = static_cast<uint64_t>(coutAlign / c0B) * wTaps * (pkN16 / 16U) * 512ULL;
+                    wCoreB = static_cast<uint64_t>(coutAlign / c0B) * wTaps * (pkNFix / 16U) * 512ULL;
                 } else if (engineId == ENGINE_A_GEMM_1X1_S1 || engineId == ENGINE_B_CONV_S1) {
                     wCoreB = static_cast<uint64_t>(coutAlign / c0B) * (in.hk * in.wk) * n1CoreMax * 512ULL;
                 } else {
@@ -420,8 +428,8 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                 const bool wFitsHalf = (wCoreB <= 504ULL * 1024ULL);
 
                 const double idealWork =
-                    static_cast<double>(effGroups) * bdTotal * mUnitsTotal * n1G / static_cast<double>(maxCores);
-                const double maxWork = static_cast<double>(gCoreMax) * bCoreMax * mCoreMax * n1CoreMax;
+                    static_cast<double>(effGroups) * bdTotal * mUnitsTotal * nUnitsG / static_cast<double>(maxCores);
+                const double maxWork = static_cast<double>(gCoreMax) * bCoreMax * mCoreMax * nUnitCoreMax;
                 const double imbalance = maxWork / std::max(1e-9, idealWork);
 
                 uint32_t mCorePix = mCoreMax * xbTotal;
@@ -431,20 +439,20 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                     mCorePix = engineBFlatM ? std::min(hi * wi, mCoreMax * 32U) : (mCoreMax * wi);
                 }
                 const double mPadWaste =
-                    static_cast<double>(AlignUpU32(std::max(1U, mCorePix), 16U)) / std::max(1U, mCorePix);
+                    static_cast<double>(AlignUpU32(std::max(1U, mCorePix), ubFixAlign)) / std::max(1U, mCorePix);
 
                 uint32_t estNTiles = 1U;
                 uint32_t unsplitNTiles = 1U;
                 if ((engineId == ENGINE_C_SUBPIXEL || engineId == ENGINE_D_POLYPHASE) &&
                     !phasePackAllN && !in.isOutNdhwc) {
-                    const uint32_t ubMG = AlignUpU32(AlignUpU32(std::min(std::max(1U, mCorePix), vecElems), 32U),
+                    const uint32_t ubMG = AlignUpU32(AlignUpU32(std::min(std::max(1U, mCorePix), vecElems), ubFixAlign),
                                                      vecElems);
                     const uint32_t dstG = (in.sw == 1U) ? ubMG :
                                           (in.sw == 3U) ? ((ubMG / 128U) * 384U) : (in.sw * ubMG);
                     const uint32_t ubPerCh = (in.sw * ubMG + in.sh * dstG + in.sh * wi) * yB;
-                    const uint32_t maxNbUb = std::max(16U, ((220U * 1024U) / std::max(1U, ubPerCh)) / 16U * 16U);
-                    estNTiles = std::max(1U, CeilDivU32(n1CoreMax * 16U, std::min(128U, maxNbUb)));
-                    unsplitNTiles = std::max(1U, CeilDivU32(n1G * 16U, std::min(128U, maxNbUb)));
+                    const uint32_t maxNbUb = std::max(ubFixAlign, ((220U * 1024U) / std::max(1U, ubPerCh)) / ubFixAlign * ubFixAlign);
+                    estNTiles = std::max(1U, CeilDivU32(cinCoreAlignCand, std::min(128U, maxNbUb)));
+                    unsplitNTiles = std::max(1U, CeilDivU32(nUnitsG * ubFixAlign, std::min(128U, maxNbUb)));
                 }
                 double nSplitPen = 1.0;
                 if (wFitsL1 && nDim > 1U && n1CoreMax < 4U && nDim > unsplitNTiles) {
@@ -495,6 +503,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                               (1.0 + 0.08 * (wTotalReads + 0.15 * xTotalReads) /
                                          std::max(1.0, static_cast<double>(wCoreB) * maxCores +
                                                            xTotalReads / std::max(1U, nDim)));
+                if (cinCoreAlignCand > 1024U) {
+                    cost += 1000.0;
+                }
                 if (!wFitsL1) {
                     cost += 100.0;
                 } else if (!wFitsHalf && wCoreB > 768ULL * 1024ULL) {
@@ -532,8 +543,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     const uint32_t mDim = bestMDim;
     const uint32_t nDim = bestNDim;
     const uint32_t coreNum = gDim * bDim * mDim * nDim;
-    const uint32_t n1CoreMax = CeilDivU32(n1G, nDim);
-    const uint32_t cinCoreAlign16 = n1CoreMax * 16U;
+    const uint32_t nUnitCoreMax = CeilDivU32(nUnitsG, nDim);
+    const uint32_t cinCoreAlign16 = nUnitCoreMax * ubFixAlign;
+    const uint32_t n1CoreMax = cinCoreAlign16 / 16U;
     const uint32_t bCoreMax = CeilDivU32(bdTotal, bDim);
 
     // 5. Stack batches (Engine C NCDHW small spatial)
@@ -547,9 +559,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     bool perPhaseW = largeStride;
     uint64_t l1WTotal64 = 0ULL;
     if (phasePackAllN) {
-        const uint32_t pkN16 = AlignUpU32(in.sh * in.sw * effCinG, 16U);
+        const uint32_t pkNFix = AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign);
         const uint32_t wTaps = (engineId == ENGINE_D_POLYPHASE) ? (bboxKh * bboxKw) : 1U;
-        l1WTotal64 = static_cast<uint64_t>(coutAlign / c0B) * wTaps * (pkN16 / 16U) * 512ULL;
+        l1WTotal64 = static_cast<uint64_t>(coutAlign / c0B) * wTaps * (pkNFix / 16U) * 512ULL;
     } else if (engineId == ENGINE_A_GEMM_1X1_S1 || engineId == ENGINE_B_CONV_S1) {
         l1WTotal64 = static_cast<uint64_t>(coutAlign / c0B) * (in.hk * in.wk) * n1CoreMax * 512ULL;
     } else {
@@ -565,9 +577,9 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
          static_cast<uint64_t>(maxRepackTaps) * n1CoreMax * 512ULL <= 112ULL * 1024ULL);
     bool weightInL1 = (!perPhaseW) && a16w8NdhwcRepackFits && (l1WTotal64 + minAReserve <= kL1UsableBytes);
 
-    // Check if Engine D even for 1 n_blk=16 across sumActiveTaps would overflow L1 -> switch to per-phase W!
+    // Check if Engine D even for 1 n_blk=ubFixAlign across sumActiveTaps would overflow L1 -> switch to per-phase W!
     if (engineId == ENGINE_D_POLYPHASE && !phasePackAllN && !weightInL1) {
-        const uint64_t minAllPhW = static_cast<uint64_t>(coutAlign / c0B) * sumActiveTaps * 512ULL;
+        const uint64_t minAllPhW = static_cast<uint64_t>(coutAlign / c0B) * sumActiveTaps * (ubFixAlign / 16U) * 512ULL;
         if (minAllPhW + minAReserve > kL1UsableBytes) {
             perPhaseW = true;
         }
@@ -687,13 +699,17 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                 const uint32_t rowStrideB = AlignUpU32(nb * yB, 32U);
                 return hasEmpty ? AlignUp256(xbTotal * rowStrideB) : 0U;
             }
-            const uint32_t mPadFix = AlignUpU32(mReal, 32U);
+            const uint32_t mPadFix = AlignUpU32(mReal, ubFixAlign);
             const uint32_t ubM = AlignUpU32(mPadFix, vecElems);
-            const uint32_t dstChElems = (in.sw == 1U) ? ubM :
-                                        (in.sw == 3U) ? ((ubM / 128U) * 384U) : (in.sw * ubM);
+            uint32_t dstChElems = (in.sw == 1U) ? ubM :
+                                  (in.sw == 3U) ? ((ubM / 128U) * 384U) : (in.sw * ubM);
+            if (hasNegQw && !largeStride) {
+                const uint32_t trimUbM = AlignUpU32(AlignUpU32(rCnt * xbL0Max, ubFixAlign), vecElems);
+                dstChElems = std::max(dstChElems, trimUbM);
+            }
             if (phasePackAllN) {
-                const uint32_t inChB = effCinG * ubM * yB;
-                const uint32_t offTmp = OddBank256(in.sh * in.sw * inChB);
+                const uint32_t pkNFix = AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign);
+                const uint32_t offTmp = OddBank256(pkNFix * ubM * yB);
                 const uint32_t tmpSlot = EvenBank256(effCinG * dstChElems * yB);
                 if (!usePackH) {
                     return (in.sw == 1U) ? offTmp : (offTmp + in.sh * tmpSlot);
@@ -724,21 +740,59 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
 
         auto l1ANeed = [&](uint32_t rCnt) -> uint32_t {
             if (engineId == ENGINE_C_SUBPIXEL) {
-                return AlignUpU32(AlignUpU32(rCnt * xbTotal, 16U) * coutAlign * xB, 512U);
+                return AlignUpU32(AlignUpU32(rCnt * xbTotal, ubFixAlign) * coutAlign * xB, 512U);
             }
             const uint32_t l1HRows = std::min(in.ho, rCnt + maxHaloTop + maxHaloBot);
             return AlignUpU32(l1HRows * in.wo * coutAlign * xB, 512U);
         };
 
+        auto load3dPadOk = [&](uint32_t rCnt) -> bool {
+            if (engineId != ENGINE_D_POLYPHASE) {
+                return true;
+            }
+            const uint32_t mPadMax = AlignUpU32(rCnt * xbL0Max, ubFixAlign);
+            if (mPadMax > 1024U) {
+                return false;
+            }
+            const uint32_t maxRowSkip = maxHaloTop + maxHaloBot;
+            const uint32_t minL1H = std::max(1U, std::min(in.ho, rCnt));
+            if (phasePackAllN) {
+                const uint32_t minOutH = CeilDivU32(maxRowSkip * xbTotal + AlignUpU32(rCnt * xbTotal, ubFixAlign), xbTotal);
+                const uint32_t needH = minOutH + bboxKh - 1U;
+                return (needH <= minL1H + 255U);
+            }
+            for (const auto& p : phases) {
+                if (p.subKh == 0U || p.subKw == 0U) {
+                    continue;
+                }
+                const uint32_t effFh = (static_cast<uint32_t>(p.subKh) - 1U) * p.subDilh + 1U;
+                const uint32_t wSkip = (p.qwMax < 0) ? static_cast<uint32_t>(-p.qwMax) : 0U;
+                const uint32_t outW = xbTotal + wSkip;
+                const uint32_t mPadP = AlignUpU32(rCnt * outW, ubFixAlign);
+                const uint32_t mStartMax = maxRowSkip * outW + ((rCnt == 1U) ? wSkip : 0U);
+                const uint32_t minOutH = CeilDivU32(mStartMax + mPadP, outW);
+                const uint32_t needH = minOutH + effFh - 1U;
+                if (mPadP > 1024U || needH > minL1H + 255U) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         if (phasePackAllN) {
-            nBlk = AlignUpU32(in.sh * in.sw * effCinG, 16U);
+            nBlk = AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign);
             const uint32_t kMinEff = (engineId == ENGINE_C_SUBPIXEL) ? std::min(c0Eff, coutAlign)
                                                                      : std::min(kTile, coutAlign);
             const uint32_t maxML0 = std::min({512U, kL0CDbElems / nBlk, kL0AbSlotBytes / (kMinEff * xB)});
             uint32_t maxR = std::max(1U, std::min(rPerCore, maxML0 / xbTotal));
             const uint32_t l1AvailA = std::max(minAReserve, kL1UsableBytes - (weightInL1 ? l1WTotal : 0U));
             while (maxR > 1U) {
-                if (l1ANeed(maxR) <= l1AvailA && ubNeeded(maxR, effCinG) <= kUbBudgetBytes) {
+                const uint32_t mPadTry = AlignUpU32(maxR * xbTotal, ubFixAlign);
+                if (l1ANeed(maxR) <= l1AvailA &&
+                    mPadTry * nBlk <= kL0CDbElems &&
+                    mPadTry * kMinEff * xB <= kL0AbSlotBytes &&
+                    load3dPadOk(maxR) &&
+                    ubNeeded(maxR, effCinG) <= kUbBudgetBytes) {
                     break;
                 }
                 --maxR;
@@ -747,12 +801,12 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
         } else if (stackBatches) {
             rowsMt = rPerCore;
             nBlk = std::min(cinCoreAlign16, 128U);
-            while (nBlk > 16U && (ubNeeded(rowsMt, nBlk) > kUbBudgetBytes ||
-                                  AlignUpU32(rowsMt * xbTotal, 16U) * nBlk > kL0CDbElems)) {
-                nBlk -= 16U;
+            while (nBlk > ubFixAlign && (ubNeeded(rowsMt, nBlk) > kUbBudgetBytes ||
+                                         AlignUpU32(rowsMt * xbTotal, ubFixAlign) * nBlk > kL0CDbElems)) {
+                nBlk -= ubFixAlign;
             }
         } else {
-            const uint32_t nbAlign = 16U;
+            const uint32_t nbAlign = ubFixAlign;
             const uint32_t nMaxCand = AlignUpU32(cinCoreAlign16, nbAlign);
             std::vector<uint32_t> candNblks;
             if (nMaxCand <= 128U) {
@@ -795,14 +849,19 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                 const uint32_t maxML0 = std::min({512U, kL0CDbElems / nb, kL0AbSlotBytes / (kEff * xB)});
                 uint32_t maxR = std::max(1U, std::min(rPerCore, maxML0 / std::max(1U, xbL0Max)));
                 while (maxR > 1U) {
-                    const bool l0cOk = (AlignUpU32(maxR * xbL0Max, 16U) * nb <= kL0CDbElems);
-                    if (l1ANeed(maxR) <= l1AvailA && l0cOk && ubNeeded(maxR, nb) <= kUbBudgetBytes) {
+                    const uint32_t mPadTry = AlignUpU32(maxR * xbL0Max, ubFixAlign);
+                    const bool l0cOk = (mPadTry * nb <= kL0CDbElems);
+                    const bool l0aOk = (mPadTry * c0Eff * xB <= kL0AbSlotBytes);
+                    if (l1ANeed(maxR) <= l1AvailA && l0cOk && l0aOk && load3dPadOk(maxR) &&
+                        ubNeeded(maxR, nb) <= kUbBudgetBytes) {
                         break;
                     }
                     --maxR;
                 }
+                const uint32_t mPadFinal = AlignUpU32(maxR * xbL0Max, ubFixAlign);
                 if (ubNeeded(maxR, nb) > kUbBudgetBytes ||
-                    (AlignUpU32(maxR * xbL0Max, 16U) * nb > kL0CDbElems) ||
+                    (mPadFinal * nb > kL0CDbElems) ||
+                    (mPadFinal * c0Eff * xB > kL0AbSlotBytes) ||
                     l1ANeed(maxR) > l1AvailA) {
                     continue;
                 }
@@ -812,7 +871,7 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                 const uint32_t nNt = CeilDivU32(cinCoreAlign16, nb);
                 const uint32_t unbalN = (nNt > 1U && (cinCoreAlign16 % nb != 0U)) ? 1U : 0U;
                 const uint32_t tinyPen = (mEff < 32U && rPerCore * xbTotal >= 32U) ? 1U : 0U;
-                const double mPadRatio = static_cast<double>(AlignUpU32(mEff, 16U)) / std::max(1U, mEff);
+                const double mPadRatio = static_cast<double>(AlignUpU32(mEff, ubFixAlign)) / std::max(1U, mEff);
                 const double haloMult = (engineId == ENGINE_D_POLYPHASE)
                     ? (1.0 + 0.08 * static_cast<double>(nMt * (maxHaloTop + maxHaloBot)) / std::max(1U, rPerCore))
                     : 1.0;
@@ -839,7 +898,8 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
                 }
             }
             nBlk = chosenNb;
-            rowsMt = (largeStride && hasNegQw) ? 1U : chosenR;
+            rowsMt = ((hasNegQw && (largeStride || in.sw == 1U)) ||
+                      (largeStride && ((rowSrcStrideB % 32U) != 0U))) ? 1U : chosenR;
         }
 
         l1ASlot = l1ANeed(rowsMt);
@@ -881,15 +941,15 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
 
     // 10. Clamp k_tile for L0A/L0B 2-slot DB (Engine A & C)
     if (engineId == ENGINE_A_GEMM_1X1_S1 || engineId == ENGINE_C_SUBPIXEL) {
-        const uint32_t mPadMax = AlignUpU32(rowsMt * ((engineId == ENGINE_C_SUBPIXEL) ? xbTotal : 1U), 16U);
-        const uint32_t nbEff = phasePackAllN ? AlignUpU32(in.sh * in.sw * effCinG, 16U) : nBlk;
+        const uint32_t mPadMax = AlignUpU32(rowsMt * ((engineId == ENGINE_C_SUBPIXEL) ? xbTotal : 1U), ubFixAlign);
+        const uint32_t nbEff = phasePackAllN ? AlignUpU32(in.sh * in.sw * effCinG, ubFixAlign) : nBlk;
         const uint32_t maxKa = (kL0AbSlotBytes / (mPadMax * xB)) / c0Eff * c0Eff;
         const uint32_t maxKb = (kL0AbSlotBytes / (nbEff * wB)) / c0Eff * c0Eff;
         kTile = std::max(c0Eff, std::min({kTile, maxKa, maxKb}));
     }
 
-    // 11. Assemble flags
-    uint32_t flags = FLAG_USE_UNIT_FLAG;
+    // 11. Assemble flags (unitFlag enabled only on L0C->GM Engines A/B; UB-routed C/D use explicit M_FIX + DblL0C)
+    uint32_t flags = (engineId == ENGINE_A_GEMM_1X1_S1 || engineId == ENGINE_B_CONV_S1) ? FLAG_USE_UNIT_FLAG : 0U;
     if (usePackH) {
         flags |= FLAG_USE_PACK_H;
     }
@@ -1065,7 +1125,7 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
     uint32_t quantMode = static_cast<uint32_t>(QuantMode::NO_QUANT);
     const auto* scaleShape = context->GetOptionalInputShape(kScaleInputIdx);
     if (scaleShape != nullptr && scaleShape->GetStorageShape().GetShapeSize() != 0) {
-        quantMode = (scaleShape->GetStorageShape().GetDim(0) == 1)
+        quantMode = (scaleShape->GetStorageShape().GetShapeSize() == 1)
                         ? static_cast<uint32_t>(QuantMode::SCALAR_QUANT)
                         : static_cast<uint32_t>(QuantMode::VECTOR_QUANT);
     }

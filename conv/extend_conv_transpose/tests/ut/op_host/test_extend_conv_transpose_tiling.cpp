@@ -267,7 +267,7 @@ TEST_P(ExtendConvTransposeTilingRunTime, general_cases)
     EXPECT_EQ(*block_dim, coreNum);
     EXPECT_EQ(coreNum, gDim * bDim * mDim * nDim);
     EXPECT_LE(engineId, 3U);
-    EXPECT_LE(static_cast<uint64_t>(l1WBase) + l1WTotal, 1016ULL * 1024ULL);
+    EXPECT_LE(static_cast<uint64_t>(l1WBase) + l1WTotal, 1008ULL * 1024ULL);
 
     if (param.direct_fz_expect.enabled) {
         const uint32_t enlarge = ReadTilingField<uint32_t>(raw_tiling_data, kEnlargeOff);
