@@ -177,6 +177,11 @@ struct CopyOutInnerBatchTool : CopyOutTool<BlockCtx, TilingData> {
             fixpipeParams.vectorRelu = reluWeightL1[nOff].GetPhyAddr();
         }
 
+        if (quantMode == static_cast<uint8_t>(QuantModeType::VECTOR_QUANT) ||
+            reluMode == static_cast<uint8_t>(ReluMode::VECTOR_RELU)) {
+            // Drain any prior Fixpipe reading FB before reloading FB for this chunk/N-tile.
+            PipeBarrier<PIPE_FIX>();
+        }
         if (quantMode == static_cast<uint8_t>(QuantModeType::VECTOR_QUANT)) {
             LocalTensor<uint64_t> scaleL1(TPosition::A1, scaleL1OffBytes, tiling.singleCoreCo);
             if constexpr (Layout == CO2Layout::ROW_MAJOR) {

@@ -43,7 +43,10 @@ struct FmPartloadProcessor {
 
     // FM-partload uses the host-decided kAL1 to derive cinL1 (one fmap L1 buffer
     // sized by aL1SpaceSize), unlike the cin-split heuristic.
-    __aicore__ inline void InitStateFm(const BlockCtx& blockCtx, const TilingData& tiling, State& state) const
+    // Non-null hoL0Out enables single-batch strideH compaction refinements (never
+    // triggered by FmPartloadInnerBatchProcessor, which passes nullptr).
+    __aicore__ inline void InitStateFm(const BlockCtx& blockCtx, const TilingData& tiling, State& state,
+                                       uint32_t* hoL0Out = nullptr) const
     {
         constexpr uint32_t GK0 = BlockCtx::GK0;
         constexpr uint32_t GK0Fmap = BlockCtx::GK0Fmap;
@@ -96,16 +99,62 @@ struct FmPartloadProcessor {
                 state.l1 = l1Layout(tiling, al1BufCnt, al1ElemPerBuf, bl1ElemCount);
             }
         }
+        if (hoL0Out != nullptr && CanCompactStrideH<BlockCtx>(tiling)) {
+            constexpr uint32_t MMAD_MAX_M = 4095u;
+            uint32_t effHoL0 = blockCtx.hoL0;
+            uint32_t fullCin = static_cast<uint32_t>(AlignB(tiling.singleCoreCi, CIN_SPLIT_ALIGN));
+            uint32_t wout = static_cast<uint32_t>(tiling.wout);
+            if constexpr (!Scheme::isHw) {
+                uint32_t nL0Aligned = static_cast<uint32_t>(AlignB(tiling.nL0, GN0));
+                uint32_t kL0 = static_cast<uint32_t>(tiling.kL0);
+                if (wout > 0 && nL0Aligned > 0 && kL0 > 0 && (blockCtx.mIdxStart % wout) == 0 &&
+                    (effHoL0 % wout) != 0) {
+                    uint32_t maxMByL0C = BlockCtx::L0C_ELEMS / nL0Aligned;
+                    uint32_t maxMByL0A = BlockCtx::AL0_BUF_ELEMS / kL0;
+                    uint32_t maxML0 = (maxMByL0C < maxMByL0A) ? maxMByL0C : maxMByL0A;
+                    if (maxML0 > MMAD_MAX_M) {
+                        maxML0 = MMAD_MAX_M;
+                    }
+                    uint32_t alignedRows = maxML0 / wout;
+                    while (alignedRows > 0 && ((alignedRows * wout) % GM0) != 0) {
+                        --alignedRows;
+                    }
+                    uint32_t alignedM = alignedRows * wout;
+                    uint32_t candCin = (fullCin > state.cinL1) ? fullCin : state.cinL1;
+                    if (alignedRows > 0 && alignedM <= blockCtx.actualM &&
+                        (alignedM >= effHoL0 ||
+                         CeilDiv(blockCtx.actualM, alignedM) <= CeilDiv(blockCtx.actualM, effHoL0)) &&
+                        static_cast<uint64_t>(alignedRows) * state.orgWin <= 0xFFFFULL &&
+                        static_cast<uint64_t>(alignedRows) * state.orgWin * candCin * sizeof(FmapT) <=
+                            state.al1BufBytes) {
+                        effHoL0 = alignedM;
+                        *hoL0Out = alignedM;
+                    }
+                }
+            }
+            uint32_t maxCompactHi =
+                (!Scheme::isHw && wout > 0 && (blockCtx.mIdxStart % wout) == 0 && (effHoL0 % wout) == 0) ?
+                    (effHoL0 / wout) :
+                    (scheme_.MaxChunkHoSpan(blockCtx, tiling) + 1);
+            if (maxCompactHi > static_cast<uint32_t>(tiling.hout)) {
+                maxCompactHi = static_cast<uint32_t>(tiling.hout);
+            }
+            if (fullCin > state.cinL1 &&
+                static_cast<uint64_t>(maxCompactHi) * state.orgWin * fullCin * sizeof(FmapT) <= state.al1BufBytes) {
+                state.cinL1 = fullCin;
+            }
+        }
         state.cinL1Blocks = static_cast<uint32_t>(CeilDiv(AlignB(tiling.singleCoreCi, GK0Fmap), state.cinL1));
     }
 
-    __aicore__ inline void operator()(const BlockCtx& blockCtx, const TilingData& tiling, GM_ADDR x, GM_ADDR filter,
+    __aicore__ inline void operator()(const BlockCtx& blockCtxIn, const TilingData& tiling, GM_ADDR x, GM_ADDR filter,
                                       GM_ADDR bias, GM_ADDR y, const ExtendParams* ep) const
     {
-        if (!blockCtx.active || blockCtx.actualCo == 0 || blockCtx.singleCoreBatch == 0)
+        if (!blockCtxIn.active || blockCtxIn.actualCo == 0 || blockCtxIn.singleCoreBatch == 0)
             return;
+        BlockCtx blockCtx = blockCtxIn;
         State state;
-        InitStateFm(blockCtx, tiling, state);
+        InitStateFm(blockCtx, tiling, state, &blockCtx.hoL0);
 
         SetFlag<HardEvent::M_MTE1>(static_cast<event_t>(0));
         SetFlag<HardEvent::M_MTE1>(static_cast<event_t>(1));

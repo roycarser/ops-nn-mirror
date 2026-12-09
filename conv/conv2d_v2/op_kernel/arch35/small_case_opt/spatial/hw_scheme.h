@@ -121,14 +121,22 @@ struct HwScheme {
     __aicore__ inline FmapRange ResolveBlockWindow(const BlockCtx& blockCtx, const TilingData& tiling) const
     {
         FmapRange window;
-        uint32_t hiStart = blockCtx.hoIdxStart * tiling.strideH;
-        uint32_t hiEnd = hiStart + (blockCtx.actualHo - 1) * tiling.strideH + tiling.dilationH * (tiling.kh - 1);
-        bool topPad = (hiStart < tiling.padTop);
-        bool botPad = (hiEnd >= static_cast<uint32_t>(tiling.hin) + tiling.padTop);
-        window.padTop = topPad ? (tiling.padTop - hiStart) : 0;
-        window.padBottom = botPad ? (hiEnd - (static_cast<uint32_t>(tiling.hin) + tiling.padTop) + 1) : 0;
-        window.hiStart = topPad ? 0 : (hiStart - tiling.padTop);
-        window.curHi = hiEnd - hiStart + 1 - window.padTop - window.padBottom;
+        bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+        if (compactH) {
+            window.padTop = 0;
+            window.padBottom = 0;
+            CalcHiWindow(tiling, blockCtx.hoIdxStart, blockCtx.hoIdxStart + blockCtx.actualHo - 1, window.curHi,
+                         window.padTop, window.hiStart, true);
+        } else {
+            uint32_t hiStart = blockCtx.hoIdxStart * tiling.strideH;
+            uint32_t hiEnd = hiStart + (blockCtx.actualHo - 1) * tiling.strideH + tiling.dilationH * (tiling.kh - 1);
+            bool topPad = (hiStart < tiling.padTop);
+            bool botPad = (hiEnd >= static_cast<uint32_t>(tiling.hin) + tiling.padTop);
+            window.padTop = topPad ? (tiling.padTop - hiStart) : 0;
+            window.padBottom = botPad ? (hiEnd - (static_cast<uint32_t>(tiling.hin) + tiling.padTop) + 1) : 0;
+            window.hiStart = topPad ? 0 : (hiStart - tiling.padTop);
+            window.curHi = hiEnd - hiStart + 1 - window.padTop - window.padBottom;
+        }
 
         uint32_t wiStart = blockCtx.woIdxStart * tiling.strideW;
         uint32_t wiEnd = wiStart + (blockCtx.actualWo - 1) * tiling.strideW + tiling.dilationW * (tiling.kw - 1);
@@ -190,7 +198,8 @@ struct HwScheme {
 
         uint32_t hoStart = blockCtx.hoIdxStart + hoOff;
         uint32_t hoEnd = hoStart + curHo - 1;
-        CalcHiWindow(tiling, hoStart, hoEnd, chunk.curHi, chunk.padTop, chunk.hiLoadOff);
+        CalcHiWindow(tiling, hoStart, hoEnd, chunk.curHi, chunk.padTop, chunk.hiLoadOff,
+                     CanCompactStrideH<BlockCtx>(tiling));
         CalcWiWindow(tiling, blockCtx.woIdxStart + woOff, curWo, chunk.curWi, chunk.padLeft, chunk.padRight,
                      chunk.wiLoadOff);
 
@@ -233,7 +242,7 @@ struct HwScheme {
             nCurWo = blockCtx.actualWo - nWoOff;
         uint32_t padTop;
         CalcHiWindow(tiling, blockCtx.hoIdxStart + nHoOff, blockCtx.hoIdxStart + nHoOff + nCurHo - 1, window.curHi,
-                     padTop, window.hiLoadOff);
+                     padTop, window.hiLoadOff, CanCompactStrideH<BlockCtx>(tiling));
         uint32_t padLeft;
         uint32_t padRight;
         CalcWiWindow(tiling, blockCtx.woIdxStart + nWoOff, nCurWo, window.curWi, padLeft, padRight, window.wiLoadOff);
@@ -251,7 +260,7 @@ struct HwScheme {
             nCurWo = blockCtx.actualWo;
         uint32_t padTop;
         CalcHiWindow(tiling, blockCtx.hoIdxStart, blockCtx.hoIdxStart + nCurHo - 1, window.curHi, padTop,
-                     window.hiLoadOff);
+                     window.hiLoadOff, CanCompactStrideH<BlockCtx>(tiling));
         uint32_t padLeft;
         uint32_t padRight;
         CalcWiWindow(tiling, blockCtx.woIdxStart, nCurWo, window.curWi, padLeft, padRight, window.wiLoadOff);
@@ -288,32 +297,9 @@ struct HwScheme {
                              static_cast<uint64_t>(wiLoadOff) * tiling.cin + cinOff;
             DataCopy(al1, fmapGm[gmOff], copyParams);
         } else {
-            Dn2NzParams copyParams;
-            if (curWi == static_cast<uint32_t>(tiling.win)) {
-                // Full-width rows: single contiguous Dn.
-                copyParams.dnNum = 1;
-                copyParams.nValue = curHi * curWi;
-                copyParams.srcDnMatrixStride = 0;
-                copyParams.dstNzMatrixStride = 0;
-            } else {
-                // W-window: one Dn per loaded H row, stride win in GM.
-                copyParams.dnNum = curHi;
-                copyParams.nValue = curWi;
-                copyParams.srcDnMatrixStride = static_cast<uint32_t>(tiling.win);
-                // dst row stride follows the fmap c0 granularity (16 fp16 slots
-                // per position, what LoadData<A2,A1,FmapT>/Load3D consume), not the
-                // weight GK0. With int8 weights GK0=32 != GK0Fmap=16, which doubled
-                // the dst row stride and made L1 hold consecutive rows (effective
-                // dilationH=1). See CASE-2026-010.
-                copyParams.dstNzMatrixStride = curWi * BlockCtx::GK0Fmap;
-            }
-            copyParams.dValue = curCin;
-            copyParams.srcDValue = static_cast<uint32_t>(tiling.hin * tiling.win);
-            copyParams.dstNzC0Stride = curHi * curWi;
-            copyParams.dstNzNStride = 1;
-            uint64_t gmOff = static_cast<uint64_t>(cinOff) * tiling.hin * tiling.win +
-                             static_cast<uint64_t>(hiLoadOff) * tiling.win + wiLoadOff;
-            DataCopy(al1, fmapGm[gmOff], copyParams);
+            bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+            LoadNchwFmapWindow<FmapT, BlockCtx::GK0Fmap>(tiling, fmapGm, al1, curHi, hiLoadOff, curWi, wiLoadOff,
+                                                         cinOff, curCin, compactH);
         }
     }
 

@@ -193,10 +193,15 @@ struct WeightPartloadProcessor {
             // Worst-case real window height of an L0 chunk (middle chunk, unclipped);
             // edge chunks clip pads and are smaller.
             uint32_t maxHoRelEnd = scheme_.MaxChunkHoSpan(blockCtx, tiling);
-            uint32_t maxHiL1 = maxHoRelEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1) + 1;
-            uint32_t hinFull = static_cast<uint32_t>(tiling.hin) + tiling.padTop + tiling.padBottom;
-            if (maxHiL1 > hinFull) {
-                maxHiL1 = hinFull;
+            bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+            uint32_t maxHiL1 = compactH ?
+                                   (maxHoRelEnd + 1) :
+                                   (maxHoRelEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1) + 1);
+            uint32_t hiCap = compactH ?
+                                 static_cast<uint32_t>(tiling.hout) :
+                                 (static_cast<uint32_t>(tiling.hin) + tiling.padTop + tiling.padBottom);
+            if (maxHiL1 > hiCap) {
+                maxHiL1 = hiCap;
             }
             return maxHiL1 * blockWindow.orgWin * CinL1(blockCtx, tiling);
         }
@@ -562,6 +567,9 @@ private:
                                 UnionDataXt xt;
                                 xt.n = static_cast<uint64_t>(tiling.unionDataXt);
                                 xt.bf.channelSize = AlignB(curCinOri, GK0Fmap);
+                                if (CanCompactStrideH<BlockCtx>(tiling)) {
+                                    xt.bf.strideH = 1;
+                                }
                                 ctx.xtBase = xt.n;
                                 UnionDataXm xm;
                                 xm.n = 0;

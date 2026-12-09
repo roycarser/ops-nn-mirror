@@ -158,14 +158,21 @@ struct MScheme {
         uint32_t orgWo = static_cast<uint32_t>(tiling.wout);
         uint32_t hoStart = blockCtx.mIdxStart / orgWo;
         uint32_t hoEnd = (blockCtx.mIdxStart + blockCtx.actualM - 1) / orgWo;
-        uint32_t hiStart = hoStart * tiling.strideH;
-        uint32_t hiEnd = hoEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1);
-        bool topPad = (hiStart < tiling.padTop);
-        bool botPad = (hiEnd >= static_cast<uint32_t>(tiling.hin) + tiling.padTop);
-        window.padTop = topPad ? (tiling.padTop - hiStart) : 0;
-        window.padBottom = botPad ? (hiEnd - (static_cast<uint32_t>(tiling.hin) + tiling.padTop) + 1) : 0;
-        window.hiStart = topPad ? 0 : (hiStart - tiling.padTop);
-        window.curHi = hiEnd - hiStart + 1 - window.padTop - window.padBottom;
+        bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+        if (compactH) {
+            window.padTop = 0;
+            window.padBottom = 0;
+            CalcHiWindow(tiling, hoStart, hoEnd, window.curHi, window.padTop, window.hiStart, true);
+        } else {
+            uint32_t hiStart = hoStart * tiling.strideH;
+            uint32_t hiEnd = hoEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1);
+            bool topPad = (hiStart < tiling.padTop);
+            bool botPad = (hiEnd >= static_cast<uint32_t>(tiling.hin) + tiling.padTop);
+            window.padTop = topPad ? (tiling.padTop - hiStart) : 0;
+            window.padBottom = botPad ? (hiEnd - (static_cast<uint32_t>(tiling.hin) + tiling.padTop) + 1) : 0;
+            window.hiStart = topPad ? 0 : (hiStart - tiling.padTop);
+            window.curHi = hiEnd - hiStart + 1 - window.padTop - window.padBottom;
+        }
 
         window.orgWin = static_cast<uint32_t>(tiling.win);
         window.curWi = window.orgWin;
@@ -212,7 +219,8 @@ struct MScheme {
             curM = blockCtx.actualM - mOff;
         uint32_t hoStart = (blockCtx.mIdxStart + mOff) / static_cast<uint32_t>(tiling.wout);
         uint32_t hoEnd = (blockCtx.mIdxStart + mOff + curM - 1) / static_cast<uint32_t>(tiling.wout);
-        CalcHiWindow(tiling, hoStart, hoEnd, chunk.curHi, chunk.padTop, chunk.hiLoadOff);
+        CalcHiWindow(tiling, hoStart, hoEnd, chunk.curHi, chunk.padTop, chunk.hiLoadOff,
+                     CanCompactStrideH<BlockCtx>(tiling));
 
         // M-mode windows always cover the full input width; the tiling pads sit
         // at the FMatrix edges and are applied by Load3D's padList.
@@ -248,7 +256,8 @@ struct MScheme {
         uint32_t hoStart = (blockCtx.mIdxStart + nextOff) / static_cast<uint32_t>(tiling.wout);
         uint32_t hoEnd = (blockCtx.mIdxStart + nextOff + curM - 1) / static_cast<uint32_t>(tiling.wout);
         uint32_t padTop;
-        CalcHiWindow(tiling, hoStart, hoEnd, window.curHi, padTop, window.hiLoadOff);
+        CalcHiWindow(tiling, hoStart, hoEnd, window.curHi, padTop, window.hiLoadOff,
+                     CanCompactStrideH<BlockCtx>(tiling));
         window.curWi = static_cast<uint32_t>(tiling.win);
         window.wiLoadOff = 0;
         return true;
@@ -263,7 +272,8 @@ struct MScheme {
         uint32_t hoStart = blockCtx.mIdxStart / static_cast<uint32_t>(tiling.wout);
         uint32_t hoEnd = (blockCtx.mIdxStart + curM - 1) / static_cast<uint32_t>(tiling.wout);
         uint32_t padTop;
-        CalcHiWindow(tiling, hoStart, hoEnd, window.curHi, padTop, window.hiLoadOff);
+        CalcHiWindow(tiling, hoStart, hoEnd, window.curHi, padTop, window.hiLoadOff,
+                     CanCompactStrideH<BlockCtx>(tiling));
         window.curWi = static_cast<uint32_t>(tiling.win);
         window.wiLoadOff = 0;
     }
@@ -287,18 +297,9 @@ struct MScheme {
             uint64_t gmOff = static_cast<uint64_t>(hiLoadOff) * curWi * tiling.cin + cinOff;
             DataCopy(al1, fmapGm[gmOff], copyParams);
         } else {
-            Dn2NzParams copyParams;
-            copyParams.dnNum = 1;
-            copyParams.nValue = curHi * curWi;
-            copyParams.dValue = curCin;
-            copyParams.srcDnMatrixStride = 0;
-            copyParams.srcDValue = static_cast<uint32_t>(tiling.hin * tiling.win);
-            copyParams.dstNzC0Stride = curHi * curWi;
-            copyParams.dstNzNStride = 1;
-            copyParams.dstNzMatrixStride = 0;
-            uint64_t gmOff = static_cast<uint64_t>(cinOff) * tiling.hin * tiling.win +
-                             static_cast<uint64_t>(hiLoadOff) * curWi;
-            DataCopy(al1, fmapGm[gmOff], copyParams);
+            bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+            LoadNchwFmapWindow<FmapT, BlockCtx::GK0Fmap>(tiling, fmapGm, al1, curHi, hiLoadOff, curWi, 0, cinOff,
+                                                         curCin, compactH);
         }
     }
 

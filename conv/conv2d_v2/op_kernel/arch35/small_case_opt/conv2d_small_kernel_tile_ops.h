@@ -378,10 +378,14 @@ struct SetupLoad3DBaseTool {
 
         Load3DCtx c;
         uint32_t cinForL3d = isKernel1x1InnerBatch ? blockCtx.cinAlignedFmap : blockCtx.cinAligned;
+        uint32_t effStrideH =
+            (InnerBatchMode == 0 && CanCompactStrideH<BlockCtx>(tiling)) ?
+                1u :
+                static_cast<uint32_t>(tiling.strideH);
         c.xtBase = ((static_cast<uint64_t>(tiling.strideW) & MASK_6) << 0) |
                    ((static_cast<uint64_t>(tiling.kw) & MASK_8) << KERNELW_OFFSET) |
                    ((static_cast<uint64_t>(tiling.kh) & MASK_8) << KERNELH_OFFSET) |
-                   ((static_cast<uint64_t>(tiling.strideH) & MASK_6) << STRIDEH_OFFSET) |
+                   ((static_cast<uint64_t>(effStrideH) & MASK_6) << STRIDEH_OFFSET) |
                    ((static_cast<uint64_t>(tiling.kw) & NINTH_BIT_MASK) << KERNELW_HIGHEST_BIT_OFFSET) |
                    ((static_cast<uint64_t>(tiling.kh) & NINTH_BIT_MASK) << KERNELH_HIGHEST_BIT_OFFSET) |
                    ((static_cast<uint64_t>(tiling.dilationW) & MASK_8) << DILATIONW_OFFSET) |
@@ -416,6 +420,9 @@ struct SetupLoad3DChunkTool {
         UnionDataXt xt;
         xt.n = static_cast<uint64_t>(tiling.unionDataXt);
         xt.bf.channelSize = curCin;
+        if (CanCompactStrideH<BlockCtx>(tiling)) {
+            xt.bf.strideH = 1;
+        }
         ctx.xtBase = xt.n;
         UnionDataXm xm;
         xm.n = 0;
@@ -436,7 +443,7 @@ struct LoadFmapChunkTool {
                                       uint32_t bufIdx, uint32_t curHi, uint32_t hiLoadOff, uint32_t curWi,
                                       uint32_t wiLoadOff, uint32_t cinOff, uint32_t curCin) const
     {
-        uint32_t elemCount = curHi * curWi * curCin;
+        uint32_t elemCount = curHi * curWi * static_cast<uint32_t>(AlignB(curCin, BlockCtx::GK0Fmap));
         LocalTensor<typename BlockCtx::FmapT> al1(TPosition::A1, bufIdx * al1BufBytes, elemCount);
         scheme.LoadFmapWindow(tiling, fmapGm, al1, curHi, hiLoadOff, curWi, wiLoadOff, cinOff, curCin);
     }
@@ -652,6 +659,11 @@ struct CopyOutTool {
             fixpipeParams.vectorRelu = reluWeightL1[nOff].GetPhyAddr();
         }
 
+        if (quantMode == static_cast<uint8_t>(QuantModeType::VECTOR_QUANT) ||
+            reluMode == static_cast<uint8_t>(ReluMode::VECTOR_RELU)) {
+            // Drain any prior Fixpipe reading FB before reloading FB for this chunk/N-tile.
+            PipeBarrier<PIPE_FIX>();
+        }
         if (quantMode == static_cast<uint8_t>(QuantModeType::VECTOR_QUANT)) {
             LocalTensor<uint64_t> scaleL1(TPosition::A1, scaleL1OffBytes, tiling.singleCoreCo);
             if constexpr (Layout == CO2Layout::ROW_MAJOR) {

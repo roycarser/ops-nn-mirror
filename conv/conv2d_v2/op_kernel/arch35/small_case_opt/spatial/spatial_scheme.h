@@ -103,14 +103,43 @@ struct SpatialChunk {
     uint32_t fpDstDnStride;
 };
 
+// NCHW compact-H eligibility: kh == 1 with strideH > 1 and zero top/bottom pad can
+// skip unused input rows directly in GM->L1 via multi-matrix Dn2Nz and run Load3D
+// with strideH = 1. Compile-time disabled for NHWC, guarded against innerBatch > 1
+// (uses its own batch loader) and 16-bit hardware loop4DstStride / dnNum limits
+// (win, hout <= 65535).
+template <typename BlockCtx, typename TilingData>
+__aicore__ inline bool CanCompactStrideH(const TilingData& tiling)
+{
+    if constexpr (BlockCtx::isNHWCin) {
+        return false;
+    }
+    return tiling.kh == 1 && tiling.strideH > 1 && tiling.padTop == 0 && tiling.padBottom == 0 &&
+           tiling.innerBatch <= 1 &&
+           static_cast<uint64_t>(tiling.win) <= 0xFFFFULL &&
+           static_cast<uint64_t>(tiling.hout) <= 0xFFFFULL;
+}
+
 // Shared Hi window of an output-row span [hoStart, hoEnd]: real GM rows to
 // load plus the top pad seen by Load3D. Mode-agnostic; the schemes only differ
 // in how they map the chunk offset onto this span.
 template <typename TilingData>
 __aicore__ inline void CalcHiWindow(const TilingData& tiling, uint32_t hoStart, uint32_t hoEnd, uint32_t& curHi,
-                                    uint32_t& padTop, uint32_t& hiLoadOff)
+                                    uint32_t& padTop, uint32_t& hiLoadOff, bool compactH = false)
 {
     uint32_t hiStart = hoStart * tiling.strideH;
+    if (compactH) {
+        padTop = 0;
+        hiLoadOff = hiStart;
+        if (hiLoadOff >= static_cast<uint32_t>(tiling.hin)) {
+            curHi = 0;
+        } else {
+            uint32_t maxRows = (static_cast<uint32_t>(tiling.hin) - 1 - hiLoadOff) / tiling.strideH + 1;
+            uint32_t needRows = hoEnd - hoStart + 1;
+            curHi = (needRows > maxRows) ? maxRows : needRows;
+        }
+        return;
+    }
     uint32_t hiEnd = hoEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1);
     if (hiStart < tiling.padTop) {
         padTop = tiling.padTop - hiStart;
@@ -122,6 +151,66 @@ __aicore__ inline void CalcHiWindow(const TilingData& tiling, uint32_t hoStart, 
     uint32_t needHi = (hoEnd - hoStart) * tiling.strideH + tiling.dilationH * (tiling.kh - 1) - padTop + 1;
     uint32_t maxGmRows = static_cast<uint32_t>(tiling.hin) - hiLoadOff;
     curHi = (needHi > maxGmRows) ? maxGmRows : needHi;
+}
+
+// Shared NCHW GM->L1 Dn2Nz window copy with optional strideH row compaction and
+// core-staggered C0-chunked dispatch (limits per-instruction 4KB page span and
+// spreads concurrent cores across physical 2MB pages / HHA slices).
+template <typename FmapT, uint32_t GK0Fmap, typename TilingData>
+__aicore__ inline void LoadNchwFmapWindow(const TilingData& tiling, const GlobalTensor<FmapT>& fmapGm,
+                                          LocalTensor<FmapT>& al1, uint32_t curHi, uint32_t hiLoadOff,
+                                          uint32_t curWi, uint32_t wiLoadOff, uint32_t cinOff, uint32_t curCin,
+                                          bool compactH)
+{
+    if (curHi == 0 || curWi == 0 || curCin == 0) {
+        return;
+    }
+    uint64_t planeHW = static_cast<uint64_t>(tiling.hin) * tiling.win;
+    bool multiRow = (curWi < static_cast<uint32_t>(tiling.win)) || (compactH && curHi > 1);
+    Dn2NzParams copyParams;
+    if (!multiRow) {
+        copyParams.dnNum = 1;
+        copyParams.nValue = static_cast<uint16_t>(curHi * curWi);
+        copyParams.srcDnMatrixStride = 0;
+        copyParams.dstNzMatrixStride = 0;
+    } else {
+        copyParams.dnNum = static_cast<uint16_t>(curHi);
+        copyParams.nValue = static_cast<uint16_t>(curWi);
+        copyParams.srcDnMatrixStride = static_cast<uint64_t>(compactH ? tiling.strideH : 1u) * tiling.win;
+        // dst row stride follows the fmap c0 granularity (GK0Fmap), not weight GK0.
+        // Keep uint32_t (hardware divides by c0 -> loop4DstStride = curWi <= 65535).
+        copyParams.dstNzMatrixStride = static_cast<uint32_t>(curWi) * GK0Fmap;
+    }
+    copyParams.srcDValue = planeHW;
+    copyParams.dstNzC0Stride = static_cast<uint16_t>(curHi * curWi);
+    copyParams.dstNzNStride = 1;
+    uint64_t baseGmOff = static_cast<uint64_t>(cinOff) * planeHW +
+                         static_cast<uint64_t>(hiLoadOff) * tiling.win + wiLoadOff;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 5102)
+    constexpr uint32_t STAGGER_MAX_CHUNKS = 8;
+    constexpr uint64_t STAGGER_MIN_PLANE_BYTES = 4096ULL;
+    if (curCin > GK0Fmap && planeHW * sizeof(FmapT) >= STAGGER_MIN_PLANE_BYTES) {
+        uint32_t cStep = static_cast<uint32_t>(AlignB(CeilDiv(curCin, STAGGER_MAX_CHUNKS), GK0Fmap));
+        uint32_t cBlocks = static_cast<uint32_t>(CeilDiv(curCin, cStep));
+        if (cBlocks > 1) {
+            uint32_t startBlk = static_cast<uint32_t>(GetBlockIdx()) % cBlocks;
+            uint32_t hwElems = curHi * curWi;
+            for (uint32_t i = 0; i < cBlocks; ++i) {
+                uint32_t cb = i + startBlk;
+                if (cb >= cBlocks) {
+                    cb -= cBlocks;
+                }
+                uint32_t segC = cb * cStep;
+                uint32_t segLen = (segC + cStep > curCin) ? (curCin - segC) : cStep;
+                copyParams.dValue = segLen;
+                DataCopy(al1[segC * hwElems], fmapGm[baseGmOff + static_cast<uint64_t>(segC) * planeHW], copyParams);
+            }
+            return;
+        }
+    }
+#endif
+    copyParams.dValue = curCin;
+    DataCopy(al1, fmapGm[baseGmOff], copyParams);
 }
 
 // Shared Wi window of an output-column span [woStart, woStart + curWo - 1]

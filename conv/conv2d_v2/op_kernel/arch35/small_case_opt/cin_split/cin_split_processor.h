@@ -120,9 +120,13 @@ struct CinSplitProcessor {
         uint32_t maxHoRelEnd = scheme_.MaxChunkHoSpan(blockCtx, tiling);
         // Tight worst-chunk load bound (CalcHiWindow needHi, padTop = 0): pads never occupy A1
         // (Load3D padList) and the clamp is the real row count, keeping A1 within aL1SpaceSize.
-        uint32_t maxHiL1 = maxHoRelEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1) + 1;
-        if (maxHiL1 > static_cast<uint32_t>(tiling.hin)) {
-            maxHiL1 = static_cast<uint32_t>(tiling.hin);
+        bool compactH = CanCompactStrideH<BlockCtx>(tiling);
+        uint32_t maxHiL1 = compactH ?
+                               (maxHoRelEnd + 1) :
+                               (maxHoRelEnd * tiling.strideH + tiling.dilationH * (tiling.kh - 1) + 1);
+        uint32_t hiCap = static_cast<uint32_t>(compactH ? tiling.hout : tiling.hin);
+        if (maxHiL1 > hiCap) {
+            maxHiL1 = hiCap;
         }
 
         uint32_t bl1ElemCount = k1Total * state.n1PerCore * GN0 * GK0;
