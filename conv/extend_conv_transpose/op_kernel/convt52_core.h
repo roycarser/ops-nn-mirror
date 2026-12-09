@@ -837,7 +837,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                             const auto evC = cSlot ? EVENT_ID3 : EVENT_ID2;
                             const uint32_t cOff32 = cSlot * l0CStride32;
 
-                            if (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U)) {
+                            if (!useUnitFlag && (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U))) {
                                 WaitFlag<HardEvent::FIX_M>(evC);
                             }
                             runGemmK(aOff, l1WBase, mPad16, curNPad16, bStart16, bRowStride16,
@@ -867,7 +867,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     dHw, static_cast<uint16_t>(mPad16),
                                     useUnitFlag, fixQuantMode, preReluMode, /*nz2ndEn=*/false, /*nz2dnEn=*/true);
                             }
-                            SetFlag<HardEvent::FIX_M>(evC);
+                            if (!useUnitFlag) {
+                                SetFlag<HardEvent::FIX_M>(evC);
+                            }
                             ++cToggle;
                         }
                         if (dblL1A && (mtIdx + 1U < nMTiles)) {
@@ -882,9 +884,11 @@ __aicore__ inline void CT_RUNNER_NAME(
                         }
                     }
                     drainL0(l0Toggle);
-                    WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
-                    if (dblL0C && cToggle >= 2U) {
-                        WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                    if (!useUnitFlag) {
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
+                        if (dblL0C && cToggle >= 2U) {
+                            WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                        }
                     }
                     PipeBarrier<PIPE_ALL>();
                 }
@@ -1070,7 +1074,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 const auto evC = cSlot ? EVENT_ID3 : EVENT_ID2;
                                 const uint32_t cOff32 = cSlot * l0CStride32;
 
-                                if (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U)) {
+                                if (!useUnitFlag && (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U))) {
                                     WaitFlag<HardEvent::FIX_M>(evC);
                                 }
                                 runConv3DK(aOff, l1WBase, curInfo.l1H, l1WCols, fH, fW, dilH, dilW,
@@ -1102,7 +1106,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         dHwOut, static_cast<uint16_t>(curInfo.mPad16),
                                         useUnitFlag, fixQuantMode, preReluMode, /*nz2ndEn=*/false, /*nz2dnEn=*/true);
                                 }
-                                SetFlag<HardEvent::FIX_M>(evC);
+                                if (!useUnitFlag) {
+                                    SetFlag<HardEvent::FIX_M>(evC);
+                                }
                                 ++cToggle;
                             }
 
@@ -1119,9 +1125,11 @@ __aicore__ inline void CT_RUNNER_NAME(
                             }
                         }
                         drainL0(l0Toggle);
-                        WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
-                        if (dblL0C && cToggle >= 2U) {
-                            WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                        if (!useUnitFlag) {
+                            WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
+                            if (dblL0C && cToggle >= 2U) {
+                                WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                            }
                         }
                         PipeBarrier<PIPE_ALL>();
                     }
@@ -1215,7 +1223,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 const auto evC = cSlot ? EVENT_ID3 : EVENT_ID2;
                                 const uint32_t cOff32 = cSlot * l0CStride32;
 
-                                if (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U)) {
+                                if (!useUnitFlag && (dblL0C ? (cToggle >= 2U) : (cToggle >= 1U))) {
                                     WaitFlag<HardEvent::FIX_M>(evC);
                                 }
                                 runConv3DK(aOff, l1WBase, curInfo.l1H, l1WCols, fH, fW, dilH, dilW,
@@ -1247,7 +1255,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                         dHwOut, static_cast<uint16_t>(mPad16),
                                         useUnitFlag, fixQuantMode, preReluMode, /*nz2ndEn=*/false, /*nz2dnEn=*/true);
                                 }
-                                SetFlag<HardEvent::FIX_M>(evC);
+                                if (!useUnitFlag) {
+                                    SetFlag<HardEvent::FIX_M>(evC);
+                                }
                                 ++cToggle;
                             }
 
@@ -1264,9 +1274,11 @@ __aicore__ inline void CT_RUNNER_NAME(
                             }
                         }
                         drainL0(l0Toggle);
-                        WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
-                        if (dblL0C && cToggle >= 2U) {
-                            WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                        if (!useUnitFlag) {
+                            WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
+                            if (dblL0C && cToggle >= 2U) {
+                                WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                            }
                         }
                         PipeBarrier<PIPE_ALL>();
                     }
@@ -2464,7 +2476,10 @@ __aicore__ inline void CT_RUNNER_NAME(
             const bool genDualPack = usePackH && (nTiles * nMTiles >= 2U) && (genOffPack0 + 2U * genPackSlotBytes <= 230U * 1024U);
             const uint32_t genOffPack1 = genDualPack ? (genOffPack0 + genPackSlotBytes) : genOffPack0;
             const bool genDblTmpNoPack = (!usePackH) && (!isLargeStride) && (sW > 1U) && (genOffTmpBase + 2U * genTmpSlotBytes <= 230U * 1024U);
-            const bool genDblL0C = (!(kNeedOffsetComp && !btPerPhaseBias)) && (2U * nBlk * maxMPad16 * 4U <= 262144U);
+            const uint32_t maxL0CMPad16 = (hasNegQw && !isLargeStride && !kOutIsNdhwc)
+                                              ? AlignUpUbFix(rowsMT * (xbTotal + maxNegQwDev))
+                                              : maxMPad16;
+            const bool genDblL0C = (!(kNeedOffsetComp && !btPerPhaseBias)) && (2U * nBlk * maxL0CMPad16 * 4U <= 262144U);
             const uint32_t genL0CStride32 = genDblL0C ? 32768U : 0U;
             const uint32_t pkPackedN16 = phasePackAllN ? AlignUpUbFix(nPhases * curCinCore) : 0U;
             const bool pkDblL0C = phasePackAllN && (2U * pkPackedN16 * maxMPad16 * 4U <= 262144U);
@@ -2476,11 +2491,13 @@ __aicore__ inline void CT_RUNNER_NAME(
 
             auto drainGenPipe = [&]() __aicore__ {
                 drainL0(l0Toggle);
-                if (cToggle >= 1U) {
-                    WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
-                }
-                if (genDblL0C && cToggle >= 2U) {
-                    WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                if (!useUnitFlag) {
+                    if (cToggle >= 1U) {
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
+                    }
+                    if (genDblL0C && cToggle >= 2U) {
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                    }
                 }
                 if (vInToggle >= 1U) {
                     WaitFlag<HardEvent::V_FIX>(EVENT_ID0);
@@ -2526,8 +2543,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                     SetFlag<HardEvent::MTE2_MTE1>(evN);
                 }
 
-                // Disable unitFlag on ALL FIX_L0C_TO_UB paths (explicit M_FIX + DblL0C avoids Chip 52 FIX->UB UF hazards).
-                const bool curUseUF = false;
+                // Enable silicon-verified FIX_L0C_TO_UB (NZ2DN) unitFlag (MMAD 2->3 + FIX_UB 3).
+                // Every NZ2DN UB path matches MMAD fractal extent exactly (mPad16 == mPadFix, curNPad16/packedN16).
+                const bool curUseUF = useUnitFlag;
                 const uint32_t ubM = AlignUpVec(curA.mPadFix);
                 const uint32_t dstChElems = (sW == 1U) ? ubM
                                                        : (isLargeStride ? (((ubM + 127U) / 128U) * 128U * sW)
@@ -2687,7 +2705,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                     const auto pkEvC = pkCSlot ? EVENT_ID3 : EVENT_ID2;
                     const uint32_t pkCOff32 = pkCSlot ? 32768U : 0U;
 
-                    if (pkDblL0C ? (mtIdx >= 2U) : (mtIdx >= 1U)) {
+                    if (!curUseUF && (pkDblL0C ? (mtIdx >= 2U) : (mtIdx >= 1U))) {
                         WaitFlag<HardEvent::FIX_M>(pkEvC);
                     }
                     if (engineId == CONV52_ENGINE_C_SUBPIXEL) {
@@ -2718,7 +2736,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                         static_cast<uint16_t>(packedN16), static_cast<uint16_t>(curA.mPadFix),
                         static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                         curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
-                    SetFlag<HardEvent::FIX_M>(pkEvC);
+                    if (!curUseUF) {
+                        SetFlag<HardEvent::FIX_M>(pkEvC);
+                    }
                     SetFlag<HardEvent::FIX_V>(EVENT_ID0);
                     WaitFlag<HardEvent::FIX_V>(EVENT_ID0);
 
@@ -3007,7 +3027,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                 const uint32_t cSlot = genDblL0C ? (cToggle & 1U) : 0U;
                                 const auto evC = cSlot ? EVENT_ID3 : EVENT_ID2;
                                 const uint32_t cOff32 = cSlot * genL0CStride32;
-                                if (genDblL0C ? (cToggle >= 2U) : (cToggle >= 1U)) {
+                                if (!curUseUF && (genDblL0C ? (cToggle >= 2U) : (cToggle >= 1U))) {
                                     WaitFlag<HardEvent::FIX_M>(evC);
                                 }
                                 const uint32_t pWOff = perPhaseW ? l1WBase : (l1WBase + pd.w_off_bytes);
@@ -3075,7 +3095,7 @@ __aicore__ inline void CT_RUNNER_NAME(
                                                 const uint32_t mPadFixP = AlignUpUbFix(mRealP);
                                                 const uint32_t mPad16P = mPadFixP;
                                                 const uint32_t ubMP = AlignUpVec(mPadFixP);
-                                                const bool curUseUFP = false;
+                                                const bool curUseUFP = curUseUF;
                                                 const uint32_t padD = ComputeLoad3dPadD(
                                                     curA.l1H, padU, effFH, outW, rowSkip * outW, mPad16P);
                                                 runConv3DK(aOff, pWOff, curA.l1H, wo,
@@ -3115,7 +3135,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                                 SetFlag<HardEvent::V_FIX>(EVENT_ID1);
                                                 WaitFlag<HardEvent::V_FIX>(EVENT_ID1);
                                             }
-                                            SetFlag<HardEvent::FIX_M>(evC);
+                                            if (!curUseUF) {
+                                                SetFlag<HardEvent::FIX_M>(evC);
+                                            }
                                             ++cToggle;
                                             continue;
                                         }
@@ -3141,7 +3163,9 @@ __aicore__ inline void CT_RUNNER_NAME(
                                     static_cast<uint16_t>(curNPad16), static_cast<uint16_t>(curA.mPadFix),
                                     static_cast<uint16_t>(ubM), static_cast<uint16_t>(curA.mPad16),
                                     curUseUF, /*nz2ndEn=*/false, /*nz2dnEn=*/true, fixQuantMode, preReluMode);
-                                SetFlag<HardEvent::FIX_M>(evC);
+                                if (!curUseUF) {
+                                    SetFlag<HardEvent::FIX_M>(evC);
+                                }
                                 ++cToggle;
                             }
 
@@ -3267,9 +3291,11 @@ __aicore__ inline void CT_RUNNER_NAME(
             if constexpr (!kOutIsNdhwc) {
                 CT_IF (phasePackAllN) {
                     drainL0(l0Toggle);
-                    WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
-                    if (pkDblL0C && nMTiles >= 2U) {
-                        WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                    if (!useUnitFlag) {
+                        WaitFlag<HardEvent::FIX_M>(EVENT_ID2);
+                        if (pkDblL0C && nMTiles >= 2U) {
+                            WaitFlag<HardEvent::FIX_M>(EVENT_ID3);
+                        }
                     }
                     WaitFlag<HardEvent::V_FIX>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);

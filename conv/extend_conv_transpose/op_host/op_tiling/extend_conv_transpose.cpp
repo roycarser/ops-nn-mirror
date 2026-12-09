@@ -46,10 +46,13 @@ constexpr size_t kScaleInputIdx = 4;
 constexpr size_t kOffsetXAttrIdx = 6;
 constexpr size_t kFixedShiftValAttrIdx = 10;
 
+constexpr uint32_t kL1UsableBytes = 1008U * 1024U; // Top 16 KiB reserved for bias/scale/zero/offsetX scratch
 constexpr uint8_t kDefaultFixedShiftA16W16 = 42U;
 constexpr uint8_t kDefaultFixedShiftA16W8 = 13U;
-
-constexpr uint32_t kL1UsableBytes = 1008U * 1024U; // Top 16 KiB reserved for bias/scale/zero/offsetX scratch
+constexpr int64_t kMinFixedShiftA16W16 = 34;
+constexpr int64_t kMaxFixedShiftA16W16 = 43;
+constexpr int64_t kMinFixedShiftA16W8 = 5;
+constexpr int64_t kMaxFixedShiftA16W8 = 14;
 constexpr uint32_t kL1HalfBytes = 512U * 1024U;
 constexpr uint32_t kUbBudgetBytes = 228U * 1024U;  // Strictly below 232 KiB scratch / 248 KiB framework cap
 constexpr uint32_t kL0AbSlotBytes = 32U * 1024U;   // 2-slot DB inside 64 KiB L0A/L0B
@@ -88,6 +91,21 @@ inline uint32_t AlignUpU32(uint32_t x, uint32_t a)
 inline uint32_t AlignUp256(uint32_t x)
 {
     return (x + 255U) & ~255U;
+}
+
+inline uint32_t NormalizeFixedShiftVal(uint32_t xB, uint32_t wB, int64_t rawVal)
+{
+    if (xB == 2U && wB == 2U) {
+        return (rawVal < kMinFixedShiftA16W16 || rawVal > kMaxFixedShiftA16W16)
+                   ? static_cast<uint32_t>(kDefaultFixedShiftA16W16)
+                   : static_cast<uint32_t>(rawVal);
+    }
+    if (xB == 2U && wB == 1U) {
+        return (rawVal < kMinFixedShiftA16W8 || rawVal > kMaxFixedShiftA16W8)
+                   ? static_cast<uint32_t>(kDefaultFixedShiftA16W8)
+                   : static_cast<uint32_t>(rawVal);
+    }
+    return 0U;
 }
 
 inline uint32_t OddBank256(uint32_t x)
@@ -235,7 +253,8 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
 
     // Effective group geometry: only FRACTAL_Z filters use ops-nn's host-enlarged group packing.
     const uint32_t enlarge = (isFilterFz && in.enlarge > 1U) ? in.enlarge : 1U;
-    const uint32_t effGroups = (isFilterFz && in.realG > 0U) ? in.realG : in.oriGroups;
+    const uint32_t minRealG = CeilDivU32(in.oriGroups, enlarge);
+    const uint32_t effGroups = (isFilterFz && in.realG >= minRealG) ? in.realG : minRealG;
     const uint32_t baseCoutG = in.oriCout / in.oriGroups;
     const uint32_t baseCinG = in.oriCin / in.oriGroups;
     const uint32_t effCoutG = baseCoutG * enlarge;
@@ -1065,8 +1084,8 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
         kTile = std::max(c0Eff, std::min({kTile, maxKa, maxKb}));
     }
 
-    // 11. Assemble flags (unitFlag enabled only on L0C->GM Engines A/B; UB-routed C/D use explicit M_FIX + DblL0C)
-    uint32_t flags = (engineId == ENGINE_A_GEMM_1X1_S1 || engineId == ENGINE_B_CONV_S1) ? FLAG_USE_UNIT_FLAG : 0U;
+    // 11. Assemble flags (unitFlag enabled across all 4 engines: L0C->GM on A/B and NZ2DN L0C->UB on C/D)
+    uint32_t flags = FLAG_USE_UNIT_FLAG;
     if (usePackH) {
         flags |= FLAG_USE_PACK_H;
     }
@@ -1162,7 +1181,7 @@ bool PlanExtendConvTransposeChip52(const ConvT52HostInput& in, optiling::ExtendC
     td.set_max_halo_top(maxHaloTop);
     td.set_max_halo_bot(maxHaloBot);
     td.set_quant_mode(in.quantMode);
-    td.set_fixed_shift_val(in.fixedShiftVal);
+    td.set_fixed_shift_val(NormalizeFixedShiftVal(xB, wB, static_cast<int64_t>(in.fixedShiftVal)));
     td.set_offset_x(in.offsetX);
     td.set_m_split_gran(mSplitGran);
 
@@ -1249,26 +1268,18 @@ static ge::graphStatus ExtendConvTransposeTilingFunc(gert::TilingContext* contex
 
     const auto* attrs = context->GetAttrs();
     int32_t offsetX = 0;
-    uint32_t fixedShiftVal = 0U;
+    const int64_t rawShiftVal =
+        (attrs != nullptr && attrs->GetAttrPointer<int64_t>(kFixedShiftValAttrIdx) != nullptr)
+            ? *(attrs->GetAttrPointer<int64_t>(kFixedShiftValAttrIdx))
+            : -1;
     if (attrs != nullptr) {
         const auto* offsetPtr = attrs->GetAttrPointer<int64_t>(kOffsetXAttrIdx);
         if (offsetPtr != nullptr) {
             offsetX = static_cast<int32_t>(static_cast<int8_t>(*offsetPtr));
         }
-        const uint8_t defaultShift = (runInfo.a_dtype_bytes == 2 && runInfo.b_dtype_bytes == 2)
-                                         ? kDefaultFixedShiftA16W16
-                                         : ((runInfo.a_dtype_bytes == 2 && runInfo.b_dtype_bytes == 1)
-                                                ? kDefaultFixedShiftA16W8
-                                                : 0U);
-        const auto* shiftPtr = attrs->GetAttrPointer<int64_t>(kFixedShiftValAttrIdx);
-        if (defaultShift == 0U) {
-            fixedShiftVal = 0U;
-        } else if (shiftPtr == nullptr || *shiftPtr <= 0 || *shiftPtr > static_cast<int64_t>(defaultShift)) {
-            fixedShiftVal = defaultShift;
-        } else {
-            fixedShiftVal = static_cast<uint32_t>(*shiftPtr);
-        }
     }
+    const uint32_t fixedShiftVal = NormalizeFixedShiftVal(
+        static_cast<uint32_t>(runInfo.a_dtype_bytes), static_cast<uint32_t>(runInfo.b_dtype_bytes), rawShiftVal);
 
     const ge::Format filterPrimaryFmt = static_cast<ge::Format>(ge::GetPrimaryFormat(runInfo.filterFormat));
     const ge::Format yPrimaryFmt = static_cast<ge::Format>(ge::GetPrimaryFormat(runInfo.yFormat));

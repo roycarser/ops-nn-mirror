@@ -28,7 +28,6 @@
 #include "kernel_run_context_facker.h"
 #include "../../../../common/op_host/op_tiling/conv_platform_util.h"
 #include "test_cube_util.h"
-#include "conv/extend_conv_transpose/op_host/op_tiling/extend_conv_transpose.h"
 
 #define SUCCESS 0
 
